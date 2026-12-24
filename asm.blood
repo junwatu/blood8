@@ -290,7 +290,22 @@ fn asm_pass(src: str, mut names: Vec<str>, mut vals: Vec<i64>, mut rom: Vec<u8>,
         }
         let on = operand.len()
         let lead: u8 = if on > 0 { operand.byte(0) } else { 0u8 }
+        if base_mode == 1u8 && lead != 35u8 {
+            if pass >= 2u64 { errs.push("${mn} only takes an immediate operand (#n) - got ${operand}") }
+            continue
+        }
         let indexed = on >= 2 && operand.byte(on - 2) == 44u8
+        if indexed && on >= 2 && operand.byte(on - 1) == 89u8 && lead != 40u8 {
+            if pass >= 2u64 { errs.push("unsupported addressing mode ,Y for ${mn} (only ,X and (zp),Y exist)") }
+        }
+        if base_mode >= 9u8 && base_mode != 9u8 && base_mode != 10u8 {
+            if indexed && lead != 40u8 && on >= 2 && operand.byte(on - 1) == 88u8 {
+                if pass >= 2u64 { errs.push("${mn} does not support ,X indexing (only LDA and STA do)") }
+            }
+            if lead == 40u8 {
+                if pass >= 2u64 { errs.push("${mn} does not support (zp),Y (only LDA and STA do)") }
+            }
+        }
         let opr: u8 = base_op
         let md: u8 = base_mode
         let expr_s: str = operand.clone()
@@ -329,7 +344,7 @@ fn asm_pass(src: str, mut names: Vec<str>, mut vals: Vec<i64>, mut rom: Vec<u8>,
                     let tgt = eval_expr(nospace(expr_s), names, vals, 2u64, mut errs)
                     let rel = tgt - (pc.to_i64() + 2)
                     if rel < -128 || rel > 127 {
-                        errs.push("branch out of range (${rel}) for ${mn} at ${pc} -> ${tgt}")
+                        errs.push("branch out of range (${rel}) for ${mn} at ${pc} -> ${tgt} (line ${li})")
                     }
                     rom[off + 1] = (rel & 255).to_u8()
                 } else if md == 2u8 || md == 3u8 {

@@ -333,9 +333,9 @@ UPDATE_AI:
         LSR A
         LSR A
         TAX
-        LDA BY
+        LDA AIERR,X
         CLC
-        ADC AIERR,X
+        ADC BY
         SEC
         SBC #4
         STA AIT

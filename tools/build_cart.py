@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Embeds a BLOOD-8 cartridge (tools/<asm> + tools/<tiles>) as a Blood string vector.
 
-Usage: build_cart.py [brickfall|serpent|volley]
+Usage: build_cart.py [brickfall|serpent|volley|galax|hopper]
 
   brickfall (default) -> cart.blood    pub fn cart_source()
   serpent             -> serpent.blood pub fn serpent_source()
@@ -15,6 +15,8 @@ CARTS = {
     "brickfall": ("cart.asm", "tiles_inc.txt", "cart.blood", "cart_source"),
     "serpent": ("serpent.asm", "tiles_serpent.txt", "serpent.blood", "serpent_source"),
     "volley": ("volley.asm", "tiles_volley.txt", "volley.blood", "volley_source"),
+    "galax": ("galax.asm", "tiles_galax.txt", "galax.blood", "galax_source"),
+    "hopper": ("hopper.asm", "tiles_hopper.txt", "hopper.blood", "hopper_source"),
 }
 
 name = sys.argv[1] if len(sys.argv) > 1 else "brickfall"

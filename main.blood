@@ -10,7 +10,7 @@ namespace blood8
 //   blood run blood8.main -- map 900               tilemap + zero page at console frame 900
 //   blood run blood8.main -- log 3600 1            zero-page hex dump per console frame
 //
-//   every mode accepts a trailing `--game brickfall|serpent|volley`
+//   every mode accepts a trailing `--game brickfall|serpent|volley|galax|hopper`
 //   (default brickfall); `log` is the fast path for tuning the bots.
 // ---------------------------------------------------------------------------
 
@@ -43,24 +43,30 @@ fn flag_val(args: Vec<str>, flag: str) -> str {
 }
 
 fn is_game(g: str) -> bool {
-    g == "brickfall" || g == "serpent" || g == "volley"
+    g == "brickfall" || g == "serpent" || g == "volley" || g == "galax" || g == "hopper"
 }
 
 fn source_for(game: str) -> str {
     if game == "serpent" { return serpent_source() }
     if game == "volley" { return volley_source() }
+    if game == "galax" { return galax_source() }
+    if game == "hopper" { return hopper_source() }
     cart_source()
 }
 
 fn title_for(game: str) -> str {
     if game == "serpent" { return "SERPENT" }
     if game == "volley" { return "VOLLEY" }
+    if game == "galax" { return "GALAX" }
+    if game == "hopper" { return "HOPPER" }
     "BRICKFALL"
 }
 
 fn bot_for(game: str) -> u64 {
     if game == "serpent" { return BOT_SERPENT }
     if game == "volley" { return BOT_VOLLEY }
+    if game == "galax" { return BOT_GALAX }
+    if game == "hopper" { return BOT_HOPPER }
     BOT_BRICKFALL
 }
 
@@ -144,7 +150,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.I
     let gflag = flag_val(args.clone(), "--game")
     let game = if gflag == "" { "brickfall" } else { gflag }
     if !is_game(game) {
-        std.sys.Stdio.write_out("unknown game '${game}' (choose brickfall, serpent or volley)\n")?
+        std.sys.Stdio.write_out("unknown game '${game}' (choose brickfall, serpent, volley, galax or hopper)\n")?
         return
     }
     let title = title_for(game)
@@ -231,7 +237,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.I
         } else {
             let zp: str = ""
             let z: u64 = 0
-            while z < 48 {
+            while z < 64 {
                 zp.push("${hex1(ram[z] / 16)}${hex1(ram[z] % 16)} ")
                 z += 1
             }
@@ -262,7 +268,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.I
             if cf % step == 0 {
                 let zl: str = ""
                 let z: u64 = 0
-                while z < 44 {
+                while z < 64 {
                     zl.push("${hex1(ram[z] / 16)}${hex1(ram[z] % 16)}")
                     z += 1
                 }
@@ -271,7 +277,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.I
             cf += 1
         }
     } else {
-        std.sys.Stdio.write_out("BLOOD-8: modes = rom OUT.bin | frame OUT.png FI | frames DIR [START END] | wav OUT.wav | map [CON_FRAMES] | log CON_FRAMES [STEP]   (append --game brickfall|serpent|volley)\n")?
+        std.sys.Stdio.write_out("BLOOD-8: modes = rom OUT.bin | frame OUT.png FI | frames DIR [START END] | wav OUT.wav | map [CON_FRAMES] | log CON_FRAMES [STEP]   (append --game brickfall|serpent|volley|galax|hopper)\n")?
     }
 }
 
@@ -408,6 +414,64 @@ test "volley cartridge assembles and scores" {
     // ST = 1 (playing), the CPU has scored at least one point by console frame 1200
     assert ram[0x08] == 1u8
     assert ram[0x06] + ram[0x07] >= 1u8
+}
+
+test "rejects unsupported addressing modes" {
+    // ,X exists only on LDA/STA; SBC/LDX etc. must not silently drop the index
+    let (_r1, e1) = assemble("LDA $$10\nSBC $$0300,X\n")
+    assert e1.len() == 1
+    let (_r2, e2) = assemble("LDX $$0300,Y\n")
+    assert e2.len() == 1
+    let (_r3, e3) = assemble("LDX ($$10),Y\n")
+    assert e3.len() == 1
+    // ORA/EOR/CPX/CPY are immediate-only
+    let (_r4, e4) = assemble("ORA $$10\n")
+    assert e4.len() == 1
+}
+
+test "galax cartridge assembles and shoots" {
+    let (rom, errs) = assemble(galax_source())
+    assert errs.len() == 0
+    let used = rom_used(rom)
+    assert used > 2500 && used < 16384
+    let (ram, regs, io, vram, bs, ast, lfsr) = new_machine()
+    let samples: Vec<f32> = Vec.filled(0, 0.0f32)
+    let cf: u64 = 0
+    while cf < 900 {
+        sim_frame(mut regs, mut ram, mut io, mut vram, rom.clone(), mut bs, cf, BOT_GALAX, mut samples, mut ast, mut lfsr, false)
+        cf += 1
+    }
+    // ST = 1 (playing), the bot has shot aliens (score > 0) and kept its lives
+    assert ram[0x0A] == 1u8
+    assert ram[0x10] == 3u8
+    assert ram[0x31] + ram[0x32] + ram[0x33] + ram[0x34] > 0u8
+    // the full base wall (20 tiles of tile 8) sits on row 14 of the map
+    let base: u64 = 0
+    let i: u64 = 0
+    while i < 20 {
+        if vram[0x1000 + 14 * 20 + i] == 8u8 { base += 1 }
+        i += 1
+    }
+    assert base == 20
+}
+
+test "hopper cartridge assembles and scores" {
+    let (rom, errs) = assemble(hopper_source())
+    assert errs.len() == 0
+    let used = rom_used(rom)
+    assert used > 2500 && used < 16384
+    let (ram, regs, io, vram, bs, ast, lfsr) = new_machine()
+    let samples: Vec<f32> = Vec.filled(0, 0.0f32)
+    let cf: u64 = 0
+    while cf < 420 {
+        sim_frame(mut regs, mut ram, mut io, mut vram, rom.clone(), mut bs, cf, BOT_HOPPER, mut samples, mut ast, mut lfsr, false)
+        cf += 1
+    }
+    // ST = 1 (playing), two goals landed (score 200), level 3, no lives lost
+    assert ram[0x05] == 1u8
+    assert ram[0x09] == 3u8
+    assert ram[0x28] == 2u8
+    assert ram[0x0A] == 3u8
 }
 
 test "a film frame encodes" {

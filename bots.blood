@@ -13,6 +13,8 @@ namespace blood8
 const BOT_BRICKFALL: u64 = 0
 const BOT_SERPENT: u64 = 1
 const BOT_VOLLEY: u64 = 2
+const BOT_GALAX: u64 = 3
+const BOT_HOPPER: u64 = 4
 
 const SCR_MAP: u64 = 0x1000
 const SCR_OAM: u64 = 0x1200
@@ -26,6 +28,8 @@ const S_APPLE: u8 = 4u8
 fn bot_input(bot: u64, cf: u64, vram: Vec<u8>, mut bs: Vec<u64>) -> u8 {
     if bot == BOT_SERPENT { return serpent_bot(cf, vram, mut bs) }
     if bot == BOT_VOLLEY { return volley_bot(cf, vram, mut bs) }
+    if bot == BOT_GALAX { return galax_bot(cf, vram, mut bs) }
+    if bot == BOT_HOPPER { return hopper_bot(cf, vram, mut bs) }
     brickfall_bot(cf, vram, mut bs)
 }
 
@@ -214,4 +218,154 @@ fn volley_bot(cf: u64, vram: Vec<u8>, mut bs: Vec<u64>) -> u8 {
     if py + 1 < target { joy = 0x08u8 }
     else if py - 1 > target { joy = 0x04u8 }
     joy
+}
+
+// ---------------------------------------------------------------------------
+// GALAX: the ship is sprites 0+1 (left half x,y,tile at OAM $1200..), the
+// bullet sprite 4, the bombs sprites 5..7, aliens tiles 1/2 on the tilemap.
+// Dodge any bomb that is over the ship's column and low enough to matter
+// (left half of the screen -> slide right, right half -> slide left), then
+// line the bullet column up under the lowest alien row's nearest alien and
+// hold A: the cartridge fires whenever its cooldown and bullet are free.
+// ---------------------------------------------------------------------------
+const G_ALIEN1: u8 = 1u8
+const G_ALIEN2: u8 =2u8
+
+fn galax_bot(cf: u64, vram: Vec<u8>, mut bs: Vec<u64>) -> u8 {
+    let tile = vram[SCR_OAM + 2]
+    if tile == 0u8 {
+        bs[0] = bs[0] + 1
+        return press_a(bs[0])
+    }
+    bs[0] = 0
+    let sx = vram[SCR_OAM].to_i64()
+    let cx = sx + 8
+    let tleft: i64 = 0
+    let tright: i64 = 0
+    let i: u64 = 0
+    while i < 3 {
+        let o = SCR_OAM + 20 + i * 4
+        if vram[o + 2] != 0u8 {
+            let bx = vram[o].to_i64() + 4
+            let by = vram[o + 1].to_i64()
+            if by >= 40 && bx > sx - 6 && bx < sx + 22 {
+                if bx < cx { tleft = tleft + 1 } else { tright = tright + 1 }
+            }
+        }
+        i += 1
+    }
+    if tleft > 0 && tright > 0 {
+        if tleft >= tright {
+            if sx >= 142 { return 0x01u8 }
+            return 0x02u8
+        }
+        if sx <= 6 { return 0x02u8 }
+        return 0x01u8
+    }
+    if tleft > 0 {
+        if sx >= 142 { return 0x01u8 }
+        return 0x02u8
+    }
+    if tright > 0 {
+        if sx <= 6 { return 0x02u8 }
+        return 0x01u8
+    }
+    // lowest row with aliens, alien nearest to the ship centre
+    let tcol: i64 = -1
+    let best: i64 = 999
+    let r: u64 = 12
+    while r >= 2 && tcol < 0 {
+        let c: u64 = 1
+        while c < 19 {
+            let t = vram[SCR_MAP + r * 20 + c]
+            if t == G_ALIEN1 || t == G_ALIEN2 {
+                let d = (c.to_i64() * 8 + 4) - cx
+                if d < 0 { d = -d }
+                if d < best {
+                    best = d
+                    tcol = c.to_i64()
+                }
+            }
+            c += 1
+        }
+        r -= 1
+    }
+    if tcol < 0 { return 0x10u8 }
+    let target = tcol * 8 - 4
+    if target < 4 { target = 4 }
+    if target > 144 { target = 144 }
+    if sx + 1 < target { return 0x02u8 }
+    if sx - 1 > target { return 0x01u8 }
+    0x10u8
+}
+
+// ---------------------------------------------------------------------------
+// HOPPER: the runner is sprite 0 (x,y,tile at OAM $1200..), the ten cars are
+// sprites 1..10 (two per lane; lane 0 = bottom road row y=96 ... lane 4 = top
+// road row y=32), the home band is row 2 (y=16). Each frame the bot compares
+// the first car of every lane with its previous x (bs[1] packs five bytes)
+// to learn that lane's direction and speed in a nibble (bs[2]: bit3 = right,
+// bits 2..0 = speed) - this keeps working when a goal speeds the lanes up.
+// On the 8 px grid it hops straight up whenever the lane above is free of
+// cars for the frames the hop occupies it (s = 1..9 ahead), otherwise it
+// waits on the grass. Standing on a lane it always hops up to the next grass
+// strip, and standing at y=16 (home) it waits for the goal pause.
+// ---------------------------------------------------------------------------
+fn hopper_lane_clear(vram: Vec<u8>, bs: Vec<u64>, lane: u64, px: i64) -> bool {
+    let meta = (bs[2] >> (lane * 4)) & 15
+    let spd = (meta & 7).to_i64()
+    if spd == 0 { return false }
+    let dir: i64 = if (meta & 8) != 0 { 1 } else { -1 }
+    let c: u64 = 0
+    while c < 2 {
+        let o = SCR_OAM + 4 * (1 + lane * 2 + c)
+        let x0 = vram[o].to_i64()
+        let s: u64 = 1
+        while s <= 9 {
+            let x = x0 + dir * spd * s.to_i64()
+            let xw = if x < 0 { x + 160 } else if x >= 160 { x - 160 } else { x }
+            if xw + 8 > px && xw < px + 8 { return false }
+            s += 1
+        }
+        c += 1
+    }
+    true
+}
+
+fn hopper_bot(cf: u64, vram: Vec<u8>, mut bs: Vec<u64>) -> u8 {
+    let tile = vram[SCR_OAM + 2]
+    if tile == 0u8 {
+        bs[0] = bs[0] + 1
+        return press_a(bs[0])
+    }
+    bs[0] = 0
+    let px = vram[SCR_OAM].to_i64()
+    let py = vram[SCR_OAM + 1].to_i64()
+    // learn direction + speed of every lane from its first car
+    let i: u64 = 0
+    while i < 5 {
+        let o = SCR_OAM + 4 * (1 + 2 * i)
+        let x = vram[o].to_u64()
+        let prev = (bs[1] >> (8 * i)) & 255
+        bs[1] = bs[1] ^ (prev << (8 * i)) ^ (x << (8 * i))
+        let d = x.to_i64() - prev.to_i64()
+        let odd = (bs[2] >> (4 * i)) & 15
+        let nib = odd
+        if d >= 1 && d <= 4 {
+            nib = 8u64 | d.to_u64()
+        } else if d <= -1 && d >= -4 {
+            nib = (0 - d).to_u64()
+        }
+        bs[2] = bs[2] ^ (odd << (4 * i)) ^ (nib << (4 * i))
+        i += 1
+    }
+    // only act when standing on the 8 px grid
+    if px % 8 != 4 || py % 8 != 0 { return 0u8 }
+    if py <= 16 { return 0u8 }
+    if py % 16 == 0 { return 0x04u8 }        // in a lane: hop up to the grass strip
+    let lane_y = py - 8
+    if lane_y == 16 { return 0x04u8 }        // grass row 3: straight up into home
+    let lane = ((96 - lane_y) / 16).to_u64()
+    if hopper_lane_clear(vram, bs, lane, px) { return 0x04u8 }
+    0u8
 }
