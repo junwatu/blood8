@@ -1,0 +1,217 @@
+namespace blood8
+
+// ---------------------------------------------------------------------------
+// Attract-mode bots. Each bot reads the console's video memory (OAM sprites
+// and the tilemap) the way a player reads the screen, and returns the joypad
+// byte for this console frame:
+//   bit0 left, bit1 right, bit2 up, bit3 down, bit4 A.
+// While its game's "menu" tile (ball / snake head) is missing the bot counts
+// hidden frames and taps A for 4 frames every 240, which starts a game from
+// the title screen and dismisses GAME OVER / WIN screens.
+// ---------------------------------------------------------------------------
+
+const BOT_BRICKFALL: u64 = 0
+const BOT_SERPENT: u64 = 1
+const BOT_VOLLEY: u64 = 2
+
+const SCR_MAP: u64 = 0x1000
+const SCR_OAM: u64 = 0x1200
+
+// tile ids the bots look for on the screen
+const S_WALL: u8 = 1u8
+const S_BODY: u8 = 2u8
+const S_HEAD: u8 = 3u8
+const S_APPLE: u8 = 4u8
+
+fn bot_input(bot: u64, cf: u64, vram: Vec<u8>, mut bs: Vec<u64>) -> u8 {
+    if bot == BOT_SERPENT { return serpent_bot(cf, vram, mut bs) }
+    if bot == BOT_VOLLEY { return volley_bot(cf, vram, mut bs) }
+    brickfall_bot(cf, vram, mut bs)
+}
+
+/// A tap: 4 frames on, 236 off, once per 240 hidden frames.
+fn press_a(hc: u64) -> u8 {
+    if hc >= 240 && (hc % 240) < 4 { return 0x10u8 }
+    0u8
+}
+
+// ---------------------------------------------------------------------------
+// BRICKFALL: track the ball (sprite 2) with the paddle (sprite 0) and pick
+// the catch zone from a 3-phase aim cycle: rel = 8 - aim -> 4 (left edge,
+// return speed -2), 10 (flat centre, speed +-1), 15 (right edge, speed +2).
+// ---------------------------------------------------------------------------
+fn brickfall_bot(cf: u64, vram: Vec<u8>, mut bs: Vec<u64>) -> u8 {
+    let joy: u8 = 0u8
+    let tile = vram[SCR_OAM + 8 + 2]
+    if tile == 0u8 {
+        bs[0] = bs[0] + 1
+        return press_a(bs[0])
+    }
+    bs[0] = 0
+    let bx = vram[SCR_OAM + 8].to_i64()
+    let px = vram[SCR_OAM].to_i64()
+    let phase = (cf / 70) % 3
+    let aim = if phase == 0 { 4 } else if phase == 1 { -2 } else { -7 }
+    let target = bx - 4 + aim
+    if px + 1 < target { joy = 0x02u8 }
+    else if px - 1 > target { joy = 0x01u8 }
+    joy
+}
+
+// ---------------------------------------------------------------------------
+// SERPENT: find the snake head and the apple on the tilemap, remember which
+// way the head moved last, then send the direction whose shortest path to
+// the apple (BFS over free cells, walls and the snake itself excluded) is
+// shortest. Heading wins ties; reversing is never allowed.
+// bs: [0]=hidden frames [1]=have prev head [2]=prev x [3]=prev y [4]=heading
+// ---------------------------------------------------------------------------
+fn serpent_bot(cf: u64, vram: Vec<u8>, mut bs: Vec<u64>) -> u8 {
+    let hx: i64 = -1
+    let hy: i64 = -1
+    let ax: i64 = -1
+    let ay: i64 = -1
+    let r: u64 = 0
+    while r < 15 {
+        let c: u64 = 0
+        while c < 20 {
+            let t = vram[SCR_MAP + r * 20 + c]
+            if t == S_HEAD {
+                hx = c.to_i64()
+                hy = r.to_i64()
+            } else if t == S_APPLE {
+                ax = c.to_i64()
+                ay = r.to_i64()
+            }
+            c += 1
+        }
+        r += 1
+    }
+    if hx < 0 || ax < 0 {
+        bs[0] = bs[0] + 1
+        bs[1] = 0
+        return press_a(bs[0])
+    }
+    bs[0] = 0
+    let heading: i64 = bs[4].to_i64()
+    if bs[1] == 0 {
+        bs[1] = 1
+        bs[2] = hx.to_u64()
+        bs[3] = hy.to_u64()
+        bs[4] = 0
+        heading = 0
+    } else {
+        let phx = bs[2].to_i64()
+        let phy = bs[3].to_i64()
+        if hx != phx || hy != phy {
+            if hx > phx { heading = 0 }
+            else if hx < phx { heading = 2 }
+            else if hy > phy { heading = 1 }
+            else { heading = 3 }
+            bs[4] = heading.to_u64()
+            bs[2] = hx.to_u64()
+            bs[3] = hy.to_u64()
+        }
+    }
+    // candidates in preference order: heading, +90, -90 (opposite is banned)
+    let best: i64 = -1
+    let bestd: i64 = 1000000
+    let k: u64 = 0
+    while k < 3 {
+        let d: i64 = heading
+        if k == 1 { d = (heading + 1) % 4 }
+        if k == 2 { d = (heading + 3) % 4 }
+        let dx: i64 = 0
+        let dy: i64 = 0
+        if d == 0 { dx = 1 }
+        if d == 1 { dy = 1 }
+        if d == 2 { dx = -1 }
+        if d == 3 { dy = -1 }
+        let nx = hx + dx
+        let ny = hy + dy
+        if nx >= 1 && nx <= 18 && ny >= 2 && ny <= 13 {
+            let t = vram[SCR_MAP + ny.to_u64() * 20 + nx.to_u64()]
+            if t == 0u8 || t == S_APPLE {
+                let dist = snake_dist(vram, nx, ny, ax, ay)
+                if dist < bestd {
+                    bestd = dist
+                    best = d
+                }
+            }
+        }
+        k += 1
+    }
+    if best == 0 { return 0x02u8 }
+    if best == 1 { return 0x08u8 }
+    if best == 2 { return 0x01u8 }
+    if best == 3 { return 0x04u8 }
+    0u8
+}
+
+/// BFS distance from (sx,sy) to (ax,ay) across free cells (empty or apple).
+fn snake_dist(vram: Vec<u8>, sx: i64, sy: i64, ax: i64, ay: i64) -> i64 {
+    let dist: Vec<i64> = Vec.filled(300, -1)
+    let qx: Vec<i64> = Vec.filled(300, 0)
+    let qy: Vec<i64> = Vec.filled(300, 0)
+    dist[(sy * 20 + sx).to_u64()] = 0
+    qx[0] = sx
+    qy[0] = sy
+    let head: u64 = 0
+    let tail: u64 = 1
+    while head < tail {
+        let cx = qx[head]
+        let cy = qy[head]
+        head += 1
+        let d0 = dist[(cy * 20 + cx).to_u64()]
+        if cx == ax && cy == ay { return d0 }
+        let k: u64 = 0
+        while k < 4 {
+            let dx: i64 = 0
+            let dy: i64 = 0
+            if k == 0 { dx = 1 }
+            if k == 1 { dy = 1 }
+            if k == 2 { dx = -1 }
+            if k == 3 { dy = -1 }
+            let nx = cx + dx
+            let ny = cy + dy
+            if nx >= 1 && nx <= 18 && ny >= 2 && ny <= 13 {
+                let idx = (ny * 20 + nx).to_u64()
+                if dist[idx] < 0 {
+                    let t = vram[SCR_MAP + idx]
+                    if t == 0u8 || t == S_APPLE {
+                        dist[idx] = d0 + 1
+                        qx[tail] = nx
+                        qy[tail] = ny
+                        tail += 1
+                    }
+                }
+            }
+            k += 1
+        }
+    }
+    1000000
+}
+
+// ---------------------------------------------------------------------------
+// VOLLEY: the ball is sprite 4 (x,y,tile at OAM $1210..), the left paddle is
+// sprites 0+1 (top at OAM $1200). The paddle tracks the ball with a 4-phase
+// aim offset (period 45 frames): +10 = top edge (VY -2), -3 = bottom edge
+// (VY +2), 0 = centre (VY +1), +14 = swings too low and lets the ball past -
+// one designed miss in four rallies keeps the CPU on the scoreboard.
+// ---------------------------------------------------------------------------
+fn volley_bot(cf: u64, vram: Vec<u8>, mut bs: Vec<u64>) -> u8 {
+    let tile = vram[SCR_OAM + 16 + 2]
+    if tile == 0u8 {
+        bs[0] = bs[0] + 1
+        return press_a(bs[0])
+    }
+    bs[0] = 0
+    let by = vram[SCR_OAM + 16 + 1].to_i64()
+    let py = vram[SCR_OAM + 1].to_i64()
+    let phase = (cf / 45) % 4
+    let aim = if phase == 0 { 10 } else if phase == 1 { -3 } else if phase == 2 { 0 } else { 14 }
+    let target = by - 4 + aim
+    let joy: u8 = 0u8
+    if py + 1 < target { joy = 0x08u8 }
+    else if py - 1 > target { joy = 0x04u8 }
+    joy
+}

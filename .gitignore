@@ -7,6 +7,6 @@
 *.o
 *.obj
 /blood8
-frames/
+frames*/
 pal.png
 .DS_Store

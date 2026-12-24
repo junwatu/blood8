@@ -303,7 +303,7 @@ fn btext(mut fb: Vec<u8>, s: str, x0: i64, y0: i64, c: u32) {
 
 /// Draws the console bezel and the 160 x 120 game screen (from colour indices `cols`)
 /// into a 192 x 144 RGBA canvas.
-fn compose_frame(cols: Vec<u8>, mut fb: Vec<u8>) {
+fn compose_frame(cols: Vec<u8>, mut fb: Vec<u8>, title: str) {
     let panel = 0x17181Eu32
     let recess = 0x06070Cu32
     let rim = 0x2A2C36u32
@@ -343,7 +343,7 @@ fn compose_frame(cols: Vec<u8>, mut fb: Vec<u8>) {
     }
     // bottom label strip
     btext(mut fb, "CARTRIDGE", 6, 135, mint)
-    btext(mut fb, "BRICKFALL", 68, 135, gold)
+    btext(mut fb, title, 68, 135, gold)
     btext(mut fb, "60 HZ", 136, 135, mint)
     // power LED
     brect(mut fb, 138, 136, 1, 1, 0x3A2A2Au32)
@@ -360,35 +360,4 @@ fn compose_frame(cols: Vec<u8>, mut fb: Vec<u8>) {
         }
         ly += 1
     }
-}
-
-// ---------------------------------------------------------------------------
-// attract-mode bot: reads the ball sprite off the PPU and works the joypad
-// (bit0 left, bit1 right, bit4 A). Presses A for 4 frames every 240 frames of
-// the ball being hidden, which starts the game from the title and dismisses
-// GAME OVER.
-// ---------------------------------------------------------------------------
-
-fn bot_input(cf: u64, vram: Vec<u8>, mut bs: Vec<u64>) -> u8 {
-    let joy: u8 = 0u8
-    let tile = vram[0x1208 + 2]
-    if tile == 0u8 {
-        bs[0] = bs[0] + 1
-        let hc = bs[0]
-        if hc >= 240 && (hc % 240) < 4 {
-            joy = 0x10u8
-        }
-    } else {
-        bs[0] = 0
-        let bx = vram[0x1208].to_i64()
-        let px = vram[0x1200].to_i64()
-        // rel = 8 - aim: 4 (left edge, speed -2), 10 (flat, speed +-1),
-        // 15 (right edge, speed +2) - three safe catch zones.
-        let phase = (cf / 70) % 3
-        let aim = if phase == 0 { 4 } else if phase == 1 { -2 } else { -7 }
-        let target = bx - 4 + aim
-        if px + 1 < target { joy = 0x02u8 }
-        else if px - 1 > target { joy = 0x01u8 }
-    }
-    joy
 }

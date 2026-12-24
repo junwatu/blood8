@@ -7,6 +7,11 @@ namespace blood8
 //   blood run blood8.main -- frame out.png 600     one film frame (192 x 144)
 //   blood run blood8.main -- frames dir 0 1440     all film frames as PNGs
 //   blood run blood8.main -- wav out.wav           the 60 s soundtrack (48 kHz mono)
+//   blood run blood8.main -- map 900               tilemap + zero page at console frame 900
+//   blood run blood8.main -- log 3600 1            zero-page hex dump per console frame
+//
+//   every mode accepts a trailing `--game brickfall|serpent|volley`
+//   (default brickfall); `log` is the fast path for tuning the bots.
 // ---------------------------------------------------------------------------
 
 fn p4(n: u64) -> str {
@@ -25,6 +30,38 @@ fn hex1(v: u8) -> str {
     if v == 13u8 { return "D" }
     if v == 14u8 { return "E" }
     "F"
+}
+
+/// Value following `flag` on the command line, or "".
+fn flag_val(args: Vec<str>, flag: str) -> str {
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        if args[i] == flag { return args[i + 1].clone() }
+        i += 1
+    }
+    ""
+}
+
+fn is_game(g: str) -> bool {
+    g == "brickfall" || g == "serpent" || g == "volley"
+}
+
+fn source_for(game: str) -> str {
+    if game == "serpent" { return serpent_source() }
+    if game == "volley" { return volley_source() }
+    cart_source()
+}
+
+fn title_for(game: str) -> str {
+    if game == "serpent" { return "SERPENT" }
+    if game == "volley" { return "VOLLEY" }
+    "BRICKFALL"
+}
+
+fn bot_for(game: str) -> u64 {
+    if game == "serpent" { return BOT_SERPENT }
+    if game == "volley" { return BOT_VOLLEY }
+    BOT_BRICKFALL
 }
 
 const FILM_FPS: u64 = 24
@@ -55,8 +92,8 @@ fn new_machine() -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u64>, Vec<f32>, Vec
 
 /// Runs one console frame: bot reads the screen, writes JOY, CPU runs to WAI,
 /// then (optionally) 800 audio samples are rendered from the APU state.
-fn sim_frame(mut regs: Vec<u8>, mut ram: Vec<u8>, mut io: Vec<u8>, mut vram: Vec<u8>, rom: Vec<u8>, mut bs: Vec<u64>, cf: u64, mut samples: Vec<f32>, mut ast: Vec<f32>, mut lfsr: Vec<f32>, audio_on: bool) -> u8 {
-    let joy = bot_input(cf, vram, mut bs)
+fn sim_frame(mut regs: Vec<u8>, mut ram: Vec<u8>, mut io: Vec<u8>, mut vram: Vec<u8>, rom: Vec<u8>, mut bs: Vec<u64>, cf: u64, bot: u64, mut samples: Vec<f32>, mut ast: Vec<f32>, mut lfsr: Vec<f32>, audio_on: bool) -> u8 {
+    let joy = bot_input(bot, cf, vram, mut bs)
     io[0x200] = joy
     let st = run_until_wai(mut regs, mut ram, mut io, mut vram, rom, 40000u64)
     if audio_on {
@@ -65,11 +102,11 @@ fn sim_frame(mut regs: Vec<u8>, mut ram: Vec<u8>, mut io: Vec<u8>, mut vram: Vec
     st
 }
 
-fn encode_frame(vram: Vec<u8>, io: Vec<u8>) -> Vec<u8> fails { image.Error } {
+fn encode_frame(vram: Vec<u8>, io: Vec<u8>, title: str) -> Vec<u8> fails { image.Error } {
     let cols: Vec<u8> = Vec.filled(19200, 0u8)
     ppu_render(vram, io, mut cols)
     let fb: Vec<u8> = Vec.filled(OUT_W * OUT_H * 4, 0u8)
-    compose_frame(cols, mut fb)
+    compose_frame(cols, mut fb, title)
     image.png_encode(image.Image { w: OUT_W.to_u32(), h: OUT_H.to_u32(), pixels: move fb })?
 }
 
@@ -104,7 +141,15 @@ fn master(samples: Vec<f32>, mut out: Vec<f32>) {
 pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, audio.Error, image.Error } {
     let args = std.os.args()
     let mode = if args.len() > 0 { args[0] } else { "help" }
-    let (rom, errs) = assemble(cart_source())
+    let gflag = flag_val(args.clone(), "--game")
+    let game = if gflag == "" { "brickfall" } else { gflag }
+    if !is_game(game) {
+        std.sys.Stdio.write_out("unknown game '${game}' (choose brickfall, serpent or volley)\n")?
+        return
+    }
+    let title = title_for(game)
+    let bot = bot_for(game)
+    let (rom, errs) = assemble(source_for(game))
     if errs.len() > 0 {
         std.sys.Stdio.write_out("assembly failed: ${errs.len()} error(s)\n")?
         let i: u64 = 0
@@ -128,10 +173,10 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.I
         let cf: u64 = 0
         let last: u8 = 0u8
         while cf < target {
-            last = sim_frame(mut regs, mut ram, mut io, mut vram, rom, mut bs, cf, mut samples, mut ast, mut lfsr, false)
+            last = sim_frame(mut regs, mut ram, mut io, mut vram, rom.clone(), mut bs, cf, bot, mut samples, mut ast, mut lfsr, false)
             cf += 1
         }
-        let png = encode_frame(vram, io)?
+        let png = encode_frame(vram, io, title.clone())?
         std.sys.Fs.write(path, png)?
         std.sys.Stdio.write_out("wrote ${path} (film frame ${fi}, console frame ${target - 1}, status ${last})\n")?
     } else if mode == "frames" {
@@ -146,10 +191,10 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.I
         while fi < end && fi < FILM_FRAMES {
             let target = (fi * 5) / 2 + 1
             while cf_now < target {
-                sim_frame(mut regs, mut ram, mut io, mut vram, rom, mut bs, cf_now, mut samples, mut ast, mut lfsr, false)
+                sim_frame(mut regs, mut ram, mut io, mut vram, rom.clone(), mut bs, cf_now, bot, mut samples, mut ast, mut lfsr, false)
                 cf_now += 1
             }
-            let png = encode_frame(vram, io)?
+            let png = encode_frame(vram, io, title.clone())?
             std.sys.Fs.write("${dir}/f_${p4(fi)}.png", png)?
             if fi % 48 == 0 { std.sys.Stdio.write_out("frame ${fi}\n")? }
             fi += 1
@@ -161,7 +206,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.I
         let samples: Vec<f32> = Vec.filled(NSAMP, 0.0f32)
         let cf: u64 = 0
         while cf < CON_FRAMES {
-            sim_frame(mut regs, mut ram, mut io, mut vram, rom, mut bs, cf, mut samples, mut ast, mut lfsr, true)
+            sim_frame(mut regs, mut ram, mut io, mut vram, rom.clone(), mut bs, cf, bot, mut samples, mut ast, mut lfsr, true)
             cf += 1
             if cf % 300 == 0 { std.sys.Stdio.write_out("console frame ${cf}\n")? }
         }
@@ -177,11 +222,21 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.I
         let cf: u64 = 0
         let last: u8 = 0u8
         while cf < cf_lim {
-            last = sim_frame(mut regs, mut ram, mut io, mut vram, rom, mut bs, cf, mut samples, mut ast, mut lfsr, false)
+            last = sim_frame(mut regs, mut ram, mut io, mut vram, rom.clone(), mut bs, cf, bot, mut samples, mut ast, mut lfsr, false)
             cf += 1
         }
         std.sys.Stdio.write_out("console frame ${cf}, status ${last}\n")?
-        std.sys.Stdio.write_out("vars: VX=${ram[0]} VY=${ram[1]} BX=${ram[2]} BY=${ram[3]} PADX=${ram[4]} BRKL=${ram[5]} LIVES=${ram[6]} LEVEL=${ram[11]} SERVE=${ram[16]} SERT=${ram[17]} ST=${ram[18]} DIRX=${ram[29]}\n")?
+        if game == "brickfall" {
+            std.sys.Stdio.write_out("vars: VX=${ram[0]} VY=${ram[1]} BX=${ram[2]} BY=${ram[3]} PADX=${ram[4]} BRKL=${ram[5]} LIVES=${ram[6]} LEVEL=${ram[11]} SERVE=${ram[16]} SERT=${ram[17]} ST=${ram[18]} DIRX=${ram[29]}\n")?
+        } else {
+            let zp: str = ""
+            let z: u64 = 0
+            while z < 48 {
+                zp.push("${hex1(ram[z] / 16)}${hex1(ram[z] % 16)} ")
+                z += 1
+            }
+            std.sys.Stdio.write_out("zp: ${zp}\n")?
+        }
         let r: u64 = 0
         while r < 15 {
             let line: str = ""
@@ -196,8 +251,27 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.I
             std.sys.Stdio.write_out("r${r}: ${line}\n")?
             r += 1
         }
+    } else if mode == "log" {
+        let cf_lim: u64 = if args.len() > 1 { std.num.parse_u64(args[1]) ?? 600 } else { 600 }
+        let step: u64 = if args.len() > 2 { std.num.parse_u64(args[2]) ?? 1 } else { 1 }
+        let (ram, regs, io, vram, bs, ast, lfsr) = new_machine()
+        let samples: Vec<f32> = Vec.filled(0, 0.0f32)
+        let cf: u64 = 0
+        while cf < cf_lim {
+            sim_frame(mut regs, mut ram, mut io, mut vram, rom.clone(), mut bs, cf, bot, mut samples, mut ast, mut lfsr, false)
+            if cf % step == 0 {
+                let zl: str = ""
+                let z: u64 = 0
+                while z < 44 {
+                    zl.push("${hex1(ram[z] / 16)}${hex1(ram[z] % 16)}")
+                    z += 1
+                }
+                std.sys.Stdio.write_out("${cf} ${zl}\n")?
+            }
+            cf += 1
+        }
     } else {
-        std.sys.Stdio.write_out("BLOOD-8: modes = rom OUT.bin | frame OUT.png FI | frames DIR [START END] | wav OUT.wav | map [CON_FRAMES]\n")?
+        std.sys.Stdio.write_out("BLOOD-8: modes = rom OUT.bin | frame OUT.png FI | frames DIR [START END] | wav OUT.wav | map [CON_FRAMES] | log CON_FRAMES [STEP]   (append --game brickfall|serpent|volley)\n")?
     }
 }
 
@@ -276,7 +350,7 @@ test "cartridge boots and draws the title screen" {
     assert errs.len() == 0
     let (ram, regs, io, vram, bs, ast, lfsr) = new_machine()
     let samples: Vec<f32> = Vec.filled(0, 0.0f32)
-    let st = sim_frame(mut regs, mut ram, mut io, mut vram, rom, mut bs, 0u64, mut samples, mut ast, mut lfsr, false)
+    let st = sim_frame(mut regs, mut ram, mut io, mut vram, rom, mut bs, 0u64, BOT_BRICKFALL, mut samples, mut ast, mut lfsr, false)
     assert st == 1u8
     // map cells were written (title text and brick strips)
     let nz: u64 = 0
@@ -291,6 +365,51 @@ test "cartridge boots and draws the title screen" {
     assert vram[0x1000 + 3 * 20 + 5] == 19u8
 }
 
+test "serpent cartridge assembles and plays" {
+    let (rom, errs) = assemble(serpent_source())
+    assert errs.len() == 0
+    let used = rom_used(rom)
+    assert used > 2500 && used < 16384
+    let (ram, regs, io, vram, bs, ast, lfsr) = new_machine()
+    let samples: Vec<f32> = Vec.filled(0, 0.0f32)
+    let cf: u64 = 0
+    while cf < 460 {
+        sim_frame(mut regs, mut ram, mut io, mut vram, rom.clone(), mut bs, cf, BOT_SERPENT, mut samples, mut ast, mut lfsr, false)
+        cf += 1
+    }
+    // bot tapped A on hidden frame 240 -> playing; it has eaten apples and grown
+    assert ram[0x0C] == 1u8
+    assert ram[0x07] >= 4u8
+    assert ram[0x04] >= 7u8
+    // the snake (tiles 2/3) and an apple (tile 4) are on the 20x15 map
+    let head: u64 = 0
+    let apple: u64 = 0
+    let i: u64 = 0
+    while i < 300 {
+        if vram[0x1000 + i] == 3u8 { head += 1 }
+        if vram[0x1000 + i] == 4u8 { apple += 1 }
+        i += 1
+    }
+    assert head == 1 && apple == 1
+}
+
+test "volley cartridge assembles and scores" {
+    let (rom, errs) = assemble(volley_source())
+    assert errs.len() == 0
+    let used = rom_used(rom)
+    assert used > 2500 && used < 16384
+    let (ram, regs, io, vram, bs, ast, lfsr) = new_machine()
+    let samples: Vec<f32> = Vec.filled(0, 0.0f32)
+    let cf: u64 = 0
+    while cf < 1200 {
+        sim_frame(mut regs, mut ram, mut io, mut vram, rom.clone(), mut bs, cf, BOT_VOLLEY, mut samples, mut ast, mut lfsr, false)
+        cf += 1
+    }
+    // ST = 1 (playing), the CPU has scored at least one point by console frame 1200
+    assert ram[0x08] == 1u8
+    assert ram[0x06] + ram[0x07] >= 1u8
+}
+
 test "a film frame encodes" {
     let (rom, errs) = assemble(cart_source())
     assert errs.len() == 0
@@ -298,9 +417,9 @@ test "a film frame encodes" {
     let samples: Vec<f32> = Vec.filled(0, 0.0f32)
     let cf: u64 = 0
     while cf < 40 {
-        sim_frame(mut regs, mut ram, mut io, mut vram, rom, mut bs, cf, mut samples, mut ast, mut lfsr, false)
+        sim_frame(mut regs, mut ram, mut io, mut vram, rom.clone(), mut bs, cf, BOT_BRICKFALL, mut samples, mut ast, mut lfsr, false)
         cf += 1
     }
-    let png = encode_frame(vram, io)?
+    let png = encode_frame(vram, io, "BRICKFALL")?
     assert png.len() > 500
 }
