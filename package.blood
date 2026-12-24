@@ -1,0 +1,6 @@
+Package {
+    name: "blood8"
+    version: "0.1.0"
+    entry: "blood8.main"
+    deps: [Dep { name: "image", source: .Blood }, Dep { name: "audio", source: .Blood, caps: [.Fs] }]
+}

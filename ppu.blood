@@ -1,0 +1,394 @@
+namespace blood8
+
+// ---------------------------------------------------------------------------
+// BLOOD-8 PPU, APU and the 192 x 144 "console bezel" film frame
+// ---------------------------------------------------------------------------
+
+const SCR_W: u64 = 160
+const SCR_H: u64 = 120
+const OUT_W: u64 = 192
+const OUT_H: u64 = 144
+const SCR_OX: u64 = 16
+const SCR_OY: u64 = 12
+
+fn clf(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+fn game_col(c: u8) -> u32 {
+    if c == 0u8 { return 0x0D0F26u32 }
+    if c == 1u8 { return 0xE4573Fu32 }
+    if c == 2u8 { return 0xFFD479u32 }
+    0x5FC8B8u32
+}
+
+// ---------------------------------------------------------------------------
+// PPU: 20 x 15 tilemap over 256 8x8 2bpp tiles, 32 sprites (colour 0 = clear)
+// ---------------------------------------------------------------------------
+
+fn ppu_render(vram: Vec<u8>, io: Vec<u8>, mut cols: Vec<u8>) {
+    let sx0 = io[0].to_u64() % 160
+    let sy0 = io[1].to_u64() % 120
+    let tcol: Vec<u8> = Vec.filled(160, 0u8)
+    let cbit: Vec<u8> = Vec.filled(160, 0u8)
+    let px: u64 = 0
+    while px < 160 {
+        let wx = (px + sx0) % 160
+        tcol[px] = (wx / 8).to_u8()
+        cbit[px] = (wx % 8).to_u8()
+        px += 1
+    }
+    let y: u64 = 0
+    while y < 120 {
+        let wy = (y + sy0) % 120
+        let ty = wy / 8
+        let ry = (wy % 8) * 2
+        let rowbase = 0x1000 + ty * 20
+        let lbase = y * 160
+        let x: u64 = 0
+        while x < 160 {
+            let tile = vram[rowbase + tcol[x].to_u64()].to_u64()
+            let tb = tile * 16 + ry
+            let b0 = vram[tb].to_u64()
+            let b1 = vram[tb + 1].to_u64()
+            let sh = 7 - cbit[x].to_u64()
+            let c = (((b0 >> sh) & 1) | (((b1 >> sh) & 1) << 1)).to_u8()
+            cols[lbase + x] = c
+            x += 1
+        }
+        // sprites on this scanline
+        let s: u64 = 0
+        while s < 32 {
+            let sy = vram[0x1200 + s * 4 + 1].to_u64()
+            if y >= sy && y < sy + 8 {
+                let sxv = vram[0x1200 + s * 4]
+                let tile = vram[0x1200 + s * 4 + 2].to_u64()
+                let fl = vram[0x1200 + s * 4 + 3].to_u64()
+                let srow = if (fl & 64u64) != 0u64 { 7 - (y - sy) } else { y - sy }
+                let tb = tile * 16 + srow * 2
+                let b0 = vram[tb].to_u64()
+                let b1 = vram[tb + 1].to_u64()
+                let x0 = if sxv >= 240u8 { sxv.to_i64() - 256 } else { sxv.to_i64() }
+                let c0: i64 = 0
+                while c0 < 8 {
+                    let cc = if (fl & 128u64) != 0u64 { 7 - c0 } else { c0 }
+                    let sh = (7 - cc).to_u64()
+                    let col = (((b0 >> sh) & 1) | (((b1 >> sh) & 1) << 1)).to_u8()
+                    if col != 0u8 {
+                        let pxx = x0 + c0
+                        if pxx >= 0 && pxx < 160 {
+                            cols[lbase + pxx.to_u64()] = col
+                        }
+                    }
+                    c0 += 1
+                }
+            }
+            s += 1
+        }
+        y += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// APU: 2 pulse + 1 triangle + 1 noise, clocked at 48 kHz, 800 samples per frame
+//
+//   ch1 pulse    f = 24000 / (period + 1)   ctrl: bits 7..6 duty, bits 3..0 volume
+//   ch2 pulse    f = 24000 / (period + 1)
+//   ch3 triangle f = 16000 / (period + 1)
+//   ch4 noise    clock = 96000 / (period + 1), 15-bit LFSR
+//   period 0 on a channel = silent
+// ---------------------------------------------------------------------------
+
+fn duty_frac(d: u64) -> f32 {
+    if d == 0u64 { return 0.125 }
+    if d == 1u64 { return 0.25 }
+    if d == 2u64 { return 0.5 }
+    0.75
+}
+
+fn apu_render(mut samples: Vec<f32>, base: u64, io: Vec<u8>, mut ast: Vec<f32>, mut lfsr: Vec<f32>) {
+    let p1 = io[0x100].to_u64()
+    let c1 = io[0x101]
+    let p2 = io[0x102].to_u64()
+    let c2 = io[0x103]
+    let p3 = io[0x104].to_u64()
+    let c3 = io[0x105]
+    let p4 = io[0x106].to_u64()
+    let c4 = io[0x107]
+
+    let f1 = if p1 > 0u64 { 24000.0 / (p1 + 1).to_f32() } else { 0.0 }
+    let f2 = if p2 > 0u64 { 24000.0 / (p2 + 1).to_f32() } else { 0.0 }
+    let f3 = if p3 > 0u64 { 16000.0 / (p3 + 1).to_f32() } else { 0.0 }
+    let n4 = if p4 > 0u64 { 96000.0 / (p4 + 1).to_f32() } else { 0.0 }
+    let d1 = duty_frac(((c1 >> 6) & 3).to_u64())
+    let d2 = duty_frac(((c2 >> 6) & 3).to_u64())
+    let v1 = (c1 & 15).to_f32() / 15.0
+    let v2 = (c2 & 15).to_f32() / 15.0
+    let v3 = (c3 & 15).to_f32() / 15.0
+    let v4 = (c4 & 15).to_f32() / 15.0
+
+    // note-change envelope reset
+    if (ast[12] - p1.to_f32()) != 0.0 { ast[4] = 0.0; ast[8] = 1.0; ast[12] = p1.to_f32() }
+    if (ast[13] - p2.to_f32()) != 0.0 { ast[5] = 0.0; ast[9] = 1.0; ast[13] = p2.to_f32() }
+    if (ast[14] - p3.to_f32()) != 0.0 { ast[6] = 1.0; ast[10] = 1.0; ast[14] = p3.to_f32() }
+    if (ast[15] - p4.to_f32()) != 0.0 { ast[7] = 0.0; ast[11] = 1.0; ast[15] = p4.to_f32() }
+
+    let inc1 = f1 / 48000.0
+    let inc2 = f2 / 48000.0
+    let inc3 = f3 / 48000.0
+    let ninc = n4 / 48000.0
+
+    let ph1 = ast[0]
+    let ph2 = ast[1]
+    let ph3 = ast[2]
+    let ph4 = ast[3]
+    let e1 = ast[4]
+    let e2 = ast[5]
+    let e3 = ast[6]
+    let e4 = ast[7]
+    let k1 = ast[8]
+    let k2 = ast[9]
+    let k3 = ast[10]
+    let k4 = ast[11]
+    let ls = lfsr[0]
+    let lacc = lfsr[1]
+
+    let j: u64 = 0
+    while j < 800 {
+        let s: f32 = 0.0
+        if p1 > 0u64 && v1 > 0.0 {
+            ph1 = ph1 + inc1
+            if ph1 >= 1.0 { ph1 = ph1 - 1.0 }
+            e1 = e1 + (1.0 - e1) * 0.02
+            k1 = k1 + (0.60 - k1) * 0.0009
+            let w = if ph1 < d1 { 1.0 } else { -1.0 }
+            s = s + w * e1 * k1 * v1 * 1.55
+        }
+        if p2 > 0u64 && v2 > 0.0 {
+            ph2 = ph2 + inc2
+            if ph2 >= 1.0 { ph2 = ph2 - 1.0 }
+            e2 = e2 + (1.0 - e2) * 0.03
+            k2 = k2 + (0.45 - k2) * 0.0012
+            let w = if ph2 < d2 { 1.0 } else { -1.0 }
+            s = s + w * e2 * k2 * v2 * 1.45
+        }
+        if p3 > 0u64 && v3 > 0.0 {
+            ph3 = ph3 + inc3
+            if ph3 >= 1.0 { ph3 = ph3 - 1.0 }
+            let t = 1.0 - 4.0 * (if ph3 < 0.5 { 0.5 - ph3 } else { ph3 - 0.5 })
+            s = s + t * v3 * 1.5
+        }
+        if p4 > 0u64 && v4 > 0.0 {
+            lacc = lacc + ninc
+            while lacc >= 1.0 {
+                lacc = lacc - 1.0
+                let st = ls.to_u64()
+                let bit = (st ^ (st >> 1)) & 1u64
+                let nst = (st >> 1) | (bit << 14)
+                ls = nst.to_f32()
+            }
+            e4 = e4 + (1.0 - e4) * 0.03
+            k4 = k4 + (0.0 - k4) * 0.0016
+            let w = if (ls.to_u64() & 1u64) != 0u64 { 1.0 } else { -1.0 }
+            s = s + w * e4 * k4 * v4 * 1.2
+        }
+        samples[base + j] = s
+        j += 1
+    }
+
+    ast[0] = ph1
+    ast[1] = ph2
+    ast[2] = ph3
+    ast[3] = ph4
+    ast[4] = e1
+    ast[5] = e2
+    ast[6] = e3
+    ast[7] = e4
+    ast[8] = k1
+    ast[9] = k2
+    ast[10] = k3
+    ast[11] = k4
+    lfsr[0] = ls
+    lfsr[1] = lacc
+}
+
+// ---------------------------------------------------------------------------
+// bezel frame compositing (192 x 144 RGBA)
+// ---------------------------------------------------------------------------
+
+fn bput(mut fb: Vec<u8>, x: i64, y: i64, c: u32) {
+    if x >= 0 && x < 192 && y >= 0 && y < 144 {
+        let i = ((y * 192 + x) * 4).to_u64()
+        fb[i] = ((c >> 16) & 255).to_u8()
+        fb[i + 1] = ((c >> 8) & 255).to_u8()
+        fb[i + 2] = (c & 255).to_u8()
+        fb[i + 3] = 255u8
+    }
+}
+
+fn brect(mut fb: Vec<u8>, x: i64, y: i64, w: i64, h: i64, c: u32) {
+    let j: i64 = 0
+    while j < h {
+        let i: i64 = 0
+        while i < w {
+            bput(mut fb, x + i, y + j, c)
+            i += 1
+        }
+        j += 1
+    }
+}
+
+fn bfont(ch: u8) -> [u8; 7] {
+    match ch {
+        65u8 => [14, 17, 17, 31, 17, 17, 17],  // A
+        66u8 => [30, 17, 17, 30, 17, 17, 30],  // B
+        67u8 => [14, 17, 16, 16, 16, 17, 14],  // C
+        68u8 => [30, 17, 17, 17, 17, 17, 30],  // D
+        69u8 => [31, 16, 16, 30, 16, 16, 31],  // E
+        70u8 => [31, 16, 16, 30, 16, 16, 16],  // F
+        71u8 => [14, 17, 16, 23, 17, 17, 14],  // G
+        72u8 => [17, 17, 17, 31, 17, 17, 17],  // H
+        73u8 => [14, 4, 4, 4, 4, 4, 14],       // I
+        74u8 => [7, 2, 2, 2, 2, 18, 12],       // J
+        75u8 => [17, 18, 20, 24, 20, 18, 17],  // K
+        76u8 => [16, 16, 16, 16, 16, 16, 31],  // L
+        77u8 => [17, 27, 21, 21, 17, 17, 17],  // M
+        78u8 => [17, 25, 21, 19, 17, 17, 17],  // N
+        79u8 => [14, 17, 17, 17, 17, 17, 14],  // O
+        80u8 => [30, 17, 17, 30, 16, 16, 16],  // P
+        81u8 => [14, 17, 17, 17, 21, 18, 13],  // Q
+        82u8 => [30, 17, 17, 30, 20, 18, 17],  // R
+        83u8 => [15, 16, 16, 14, 1, 1, 30],    // S
+        84u8 => [31, 4, 4, 4, 4, 4, 4],        // T
+        85u8 => [17, 17, 17, 17, 17, 17, 14],  // U
+        86u8 => [17, 17, 17, 17, 17, 10, 4],   // V
+        87u8 => [17, 17, 17, 21, 21, 27, 17],  // W
+        88u8 => [17, 17, 10, 4, 10, 17, 17],   // X
+        89u8 => [17, 17, 10, 4, 4, 4, 4],      // Y
+        90u8 => [31, 1, 2, 4, 8, 16, 31],      // Z
+        48u8 => [14, 17, 19, 21, 25, 17, 14],  // 0
+        49u8 => [4, 12, 4, 4, 4, 4, 14],       // 1
+        50u8 => [14, 17, 1, 2, 4, 8, 31],      // 2
+        51u8 => [30, 1, 1, 14, 1, 1, 30],      // 3
+        52u8 => [2, 6, 10, 18, 31, 2, 2],      // 4
+        53u8 => [31, 16, 30, 1, 1, 17, 14],    // 5
+        54u8 => [14, 16, 16, 30, 17, 17, 14],  // 6
+        55u8 => [31, 1, 2, 4, 8, 8, 8],        // 7
+        56u8 => [14, 17, 17, 14, 17, 17, 14],  // 8
+        57u8 => [14, 17, 17, 15, 1, 1, 14],    // 9
+        45u8 => [0, 0, 0, 31, 0, 0, 0],        // -
+        _ => [0, 0, 0, 0, 0, 0, 0],
+    }
+}
+
+fn btext(mut fb: Vec<u8>, s: str, x0: i64, y0: i64, c: u32) {
+    let ci: u64 = 0
+    while ci < s.len() {
+        let rows = bfont(s.byte(ci))
+        let gy: u64 = 0
+        while gy < 7 {
+            let bits = rows[gy].to_u64()
+            let gx: u64 = 0
+            while gx < 5 {
+                if ((bits >> (4 - gx)) & 1) != 0 {
+                    bput(mut fb, x0 + (ci.to_i64() * 6 + gx.to_i64()), y0 + gy.to_i64(), c)
+                }
+                gx += 1
+            }
+            gy += 1
+        }
+        ci += 1
+    }
+}
+
+/// Draws the console bezel and the 160 x 120 game screen (from colour indices `cols`)
+/// into a 192 x 144 RGBA canvas.
+fn compose_frame(cols: Vec<u8>, mut fb: Vec<u8>) {
+    let panel = 0x17181Eu32
+    let recess = 0x06070Cu32
+    let rim = 0x2A2C36u32
+    let gold = 0xFFD479u32
+    let mint = 0x5FC8B8u32
+    let coral = 0xE4573Fu32
+    brect(mut fb, 0, 0, 192, 144, panel)
+    // top label strip
+    brect(mut fb, 0, 0, 192, 1, rim)
+    btext(mut fb, "BLOOD-8", 6, 2, gold)
+    btext(mut fb, "4 COLOURS", 132, 2, mint)
+    // screen recess
+    brect(mut fb, 14, 10, 164, 124, recess)
+    brect(mut fb, 15, 11, 164, 1, rim)
+    // game screen with scanlines on odd rows
+    let y: u64 = 0
+    while y < 120 {
+        let dim = (y & 1) == 1
+        let x: u64 = 0
+        while x < 160 {
+            let c = cols[y * 160 + x]
+            let rgbv = game_col(c)
+            let r0 = ((rgbv >> 16) & 255).to_u64()
+            let g0 = ((rgbv >> 8) & 255).to_u64()
+            let b0 = (rgbv & 255).to_u64()
+            let rr = if dim { (r0 * 216) / 255 } else { r0 }
+            let gg = if dim { (g0 * 216) / 255 } else { g0 }
+            let bb = if dim { (b0 * 216) / 255 } else { b0 }
+            let i = ((y + 12) * 192 + (x + 16)) * 4
+            fb[i] = rr.to_u8()
+            fb[i + 1] = gg.to_u8()
+            fb[i + 2] = bb.to_u8()
+            fb[i + 3] = 255u8
+            x += 1
+        }
+        y += 1
+    }
+    // bottom label strip
+    btext(mut fb, "CARTRIDGE", 6, 135, mint)
+    btext(mut fb, "BRICKFALL", 68, 135, gold)
+    btext(mut fb, "60 HZ", 136, 135, mint)
+    // power LED
+    brect(mut fb, 138, 136, 1, 1, 0x3A2A2Au32)
+    let ly: i64 = -2
+    while ly <= 2 {
+        let lx: i64 = -2
+        while lx <= 2 {
+            let d2 = lx * lx + ly * ly
+            if d2 <= 4 {
+                let c = if d2 <= 1 { 0xFF8A6Au32 } else { coral }
+                bput(mut fb, 182 + lx, 138 + ly, c)
+            }
+            lx += 1
+        }
+        ly += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// attract-mode bot: reads the ball sprite off the PPU and works the joypad
+// (bit0 left, bit1 right, bit4 A). Presses A for 4 frames every 240 frames of
+// the ball being hidden, which starts the game from the title and dismisses
+// GAME OVER.
+// ---------------------------------------------------------------------------
+
+fn bot_input(cf: u64, vram: Vec<u8>, mut bs: Vec<u64>) -> u8 {
+    let joy: u8 = 0u8
+    let tile = vram[0x1208 + 2]
+    if tile == 0u8 {
+        bs[0] = bs[0] + 1
+        let hc = bs[0]
+        if hc >= 240 && (hc % 240) < 4 {
+            joy = 0x10u8
+        }
+    } else {
+        bs[0] = 0
+        let bx = vram[0x1208].to_i64()
+        let px = vram[0x1200].to_i64()
+        // rel = 8 - aim: 4 (left edge, speed -2), 10 (flat, speed +-1),
+        // 15 (right edge, speed +2) - three safe catch zones.
+        let phase = (cf / 70) % 3
+        let aim = if phase == 0 { 4 } else if phase == 1 { -2 } else { -7 }
+        let target = bx - 4 + aim
+        if px + 1 < target { joy = 0x02u8 }
+        else if px - 1 > target { joy = 0x01u8 }
+    }
+    joy
+}

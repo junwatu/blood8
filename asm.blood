@@ -1,0 +1,369 @@
+namespace blood8
+
+// ---------------------------------------------------------------------------
+// BLOOD-8 assembler
+//
+// Line forms:
+//   ; comment
+//   LABEL:
+//   NAME = expr
+//   .org  <addr>
+//   .byte expr, expr, ...
+//   .word expr, expr, ...
+//   .asciiz 'TEXT'
+//   MNEMONIC operand
+//
+// Operands: #expr (immediate), expr (absolute), expr,X (indexed),
+//           (zp),Y (indirect indexed), label (relative for branches).
+// Expressions: terms joined by + or -, each term a decimal, $hex, 'c' char,
+//              label, <label (low byte) or >label (high byte).
+// ---------------------------------------------------------------------------
+
+fn is_ident(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8
+}
+
+fn hex_val(c: u8) -> i64 {
+    if c >= 48u8 && c <= 57u8 { return (c - 48u8).to_i64() }
+    if c >= 65u8 && c <= 70u8 { return (c - 55u8).to_i64() }
+    if c >= 97u8 && c <= 102u8 { return (c - 87u8).to_i64() }
+    -1
+}
+
+fn sub(s: str, a: u64, b: u64) -> str {
+    let bb = std.bytes.Bytes.new()
+    let i = a
+    let e = if b > s.len() { s.len() } else { b }
+    while i < e {
+        bb.push_byte(s.byte(i))
+        i += 1
+    }
+    try { bb.to_str()? } catch { _ => "" }
+}
+
+fn find_ch(s: str, ch: u8) -> i64 {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == ch { return i.to_i64() }
+        i += 1
+    }
+    -1
+}
+
+fn cut_comment(line: str) -> str {
+    let k = find_ch(line, 59u8) // ';'
+    if k >= 0 { return sub(line, 0, k.to_u64()) }
+    line.clone()
+}
+
+fn strip_ws(s: str) -> str {
+    let n = s.len()
+    let a: u64 = 0
+    while a < n && s.byte(a) <= 32u8 { a += 1 }
+    let b: u64 = n
+    while b > a && s.byte(b - 1) <= 32u8 { b -= 1 }
+    sub(s, a, b)
+}
+
+fn nospace(s: str) -> str {
+    let bb = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c > 32u8 { bb.push_byte(c) }
+        i += 1
+    }
+    try { bb.to_str()? } catch { _ => "" }
+}
+
+/// Splits "WORD rest..." into (word, rest) at the first whitespace.
+fn split_first(s: str) -> (str, str) {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n && s.byte(i) > 32u8 { i += 1 }
+    let w = sub(s, 0, i)
+    let j = i
+    while j < n && s.byte(j) <= 32u8 { j += 1 }
+    let r = sub(s, j, n)
+    (w, r)
+}
+
+fn split_commas(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let st: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if s.byte(i) == 44u8 {
+            out.push(sub(s, st, i))
+            st = i + 1
+        }
+        i += 1
+    }
+    if n > st || out.len() == 0 { out.push(sub(s, st, n)) }
+    out
+}
+
+fn sym_find(names: Vec<str>, vals: Vec<i64>, name: str) -> i64 {
+    let i: u64 = 0
+    while i < names.len() {
+        if names[i] == name { return vals[i] }
+        i += 1
+    }
+    -1
+}
+
+fn eval_expr(expr: str, names: Vec<str>, vals: Vec<i64>, pass: u64, mut errs: Vec<str>) -> i64 {
+    let n = expr.len()
+    let i: u64 = 0
+    let total: i64 = 0
+    let sign: i64 = 1
+    while i < n {
+        let c = expr.byte(i)
+        if c == 43u8 { sign = 1; i += 1; continue }
+        if c == 45u8 { sign = -1; i += 1; continue }
+        let hl: u8 = 0
+        if c == 60u8 { hl = 1; i += 1 }
+        else if c == 62u8 { hl = 2; i += 1 }
+        if i >= n { break }
+        let c2 = expr.byte(i)
+        let v: i64 = 0
+        if c2 == 36u8 {
+            i += 1
+            while i < n {
+                let h = hex_val(expr.byte(i))
+                if h < 0 { break }
+                v = v * 16 + h
+                i += 1
+            }
+        } else if c2 == 39u8 {
+            if i + 1 < n { v = expr.byte(i + 1).to_i64() }
+            i += 3
+        } else if c2 >= 48u8 && c2 <= 57u8 {
+            while i < n {
+                let d = expr.byte(i)
+                if d < 48u8 || d > 57u8 { break }
+                v = v * 10 + (d.to_i64() - 48)
+                i += 1
+            }
+        } else if is_ident(c2) || c2 == 46u8 {
+            let st = i
+            while i < n && (is_ident(expr.byte(i)) || expr.byte(i) == 46u8) { i += 1 }
+            let nm = sub(expr, st, i)
+            let found = sym_find(names, vals, nm)
+            if found < 0 {
+                if pass >= 2 { errs.push("undefined symbol ${nm}") }
+            } else {
+                v = found
+            }
+        } else {
+            i += 1
+            continue
+        }
+        if hl == 1u8 { v = v & 255 }
+        if hl == 2u8 { v = (v >> 8) & 255 }
+        total += sign * v
+    }
+    total
+}
+
+fn asm_pass(src: str, mut names: Vec<str>, mut vals: Vec<i64>, mut rom: Vec<u8>, mut errs: Vec<str>, pass: u64) {
+    let lines = src.lines()
+    let pc: u64 = 0x4000
+    let li: u64 = 0
+    while li < lines.len() {
+        let raw = cut_comment(lines[li])
+        let t = strip_ws(raw)
+        li += 1
+        if t.len() == 0 { continue }
+        let ln = t.len()
+        let c0 = t.byte(0)
+
+        // ---- directives ----
+        if c0 == 46u8 {
+            let (dir, rest0) = split_first(t)
+            let rest = strip_ws(rest0)
+            if dir == ".org" {
+                let v = eval_expr(nospace(rest), names, vals, pass, mut errs)
+                if v < 16384 || v > 32767 {
+                    if pass >= 2u64 { errs.push(".org out of ROM range: ${v}") }
+                } else {
+                    pc = v.to_u64()
+                }
+            } else if dir == ".byte" {
+                let parts = split_commas(rest)
+                let pi: u64 = 0
+                while pi < parts.len() {
+                    let v = eval_expr(nospace(parts[pi]), names, vals, pass, mut errs)
+                    if pass >= 2u64 {
+                        if pc < 0x4000 || pc >= 0x8000 {
+                            errs.push("ROM overflow at ${pc}")
+                        } else {
+                            rom[(pc - 0x4000)] = (v & 255).to_u8()
+                        }
+                    }
+                    pc += 1
+                    pi += 1
+                }
+            } else if dir == ".word" {
+                let parts = split_commas(rest)
+                let pi: u64 = 0
+                while pi < parts.len() {
+                    let v = eval_expr(nospace(parts[pi]), names, vals, pass, mut errs)
+                    if pass >= 2u64 {
+                        if pc + 1 < 0x4000 || pc + 1 >= 0x8000 {
+                            errs.push("ROM overflow at ${pc}")
+                        } else {
+                            rom[(pc - 0x4000)] = (v & 255).to_u8()
+                            rom[(pc + 1 - 0x4000)] = ((v >> 8) & 255).to_u8()
+                        }
+                    }
+                    pc += 2
+                    pi += 1
+                }
+            } else if dir == ".asciiz" {
+                let q = find_ch(rest, 39u8)
+                let k = if q >= 0 { find_ch(sub(rest, (q + 1).to_u64(), rest.len()), 39u8) } else { -1 }
+                if q < 0 || k < 0 {
+                    if pass >= 2u64 { errs.push("bad .asciiz literal") }
+                } else {
+                    let a = (q + 1).to_u64()
+                    let e = a + k.to_u64()
+                    let body = sub(rest, a, e)
+                    if pass >= 2u64 {
+                        let ci: u64 = 0
+                        while ci < body.len() {
+                            if pc < 0x4000 || pc >= 0x8000 {
+                                errs.push("ROM overflow at ${pc}")
+                            } else {
+                                rom[(pc - 0x4000)] = body.byte(ci)
+                            }
+                            pc += 1
+                            ci += 1
+                        }
+                        if pc < 0x4000 || pc >= 0x8000 {
+                            errs.push("ROM overflow at ${pc}")
+                        } else {
+                            rom[(pc - 0x4000)] = 0u8
+                        }
+                        pc += 1
+                    } else {
+                        pc += body.len() + 1
+                    }
+                }
+            } else {
+                if pass >= 2u64 { errs.push("unknown directive ${dir}") }
+            }
+            continue
+        }
+
+        // ---- label ----
+        if t.byte(ln - 1) == 58u8 { // ':'
+            let name = strip_ws(sub(t, 0, ln - 1))
+            if pass == 1u64 {
+                names.push(name)
+                vals.push(pc.to_i64())
+            }
+            continue
+        }
+
+        // ---- constant: NAME = expr ----
+        let eq = find_ch(t, 61u8)
+        if eq > 0 {
+            let name = strip_ws(sub(t, 0, eq.to_u64()))
+            let expr = strip_ws(sub(t, (eq + 1).to_u64(), ln))
+            if pass == 1u64 {
+                let v = eval_expr(nospace(expr), names, vals, 1u64, mut errs)
+                names.push(name)
+                vals.push(v)
+            }
+            continue
+        }
+
+        // ---- instruction ----
+        let (mn, rest0) = split_first(t)
+        let operand = nospace(rest0)
+        let (base_op, base_mode) = asm_lookup(mn)
+        if base_mode == 0u8 && base_op == OP_INVALID {
+            if pass >= 2u64 { errs.push("unknown mnemonic ${mn}") }
+            continue
+        }
+        let on = operand.len()
+        let lead: u8 = if on > 0 { operand.byte(0) } else { 0u8 }
+        let indexed = on >= 2 && operand.byte(on - 2) == 44u8
+        let opr: u8 = base_op
+        let md: u8 = base_mode
+        let expr_s: str = operand.clone()
+        if base_mode >= 9u8 {
+            let (rop, rmd) = asm_resolve(base_mode, lead, indexed)
+            opr = rop
+            md = rmd
+            if lead == 35u8 {
+                expr_s = sub(operand, 1, on)
+            } else if lead == 40u8 {
+                let close = find_ch(operand, 41u8)
+                if close < 0 {
+                    if pass >= 2u64 { errs.push("missing ) in operand ${operand}") }
+                    expr_s = sub(operand, 1, on)
+                } else {
+                    expr_s = sub(operand, 1, close.to_u64())
+                }
+            } else if indexed {
+                expr_s = sub(operand, 0, on - 2)
+            }
+        }
+        let size = 1 + mode_operands(md)
+        if pass >= 2u64 {
+            if opr == OP_INVALID {
+                errs.push("bad operand for ${mn}: ${operand}")
+            } else if pc < 0x4000 || pc + size > 0x8000 {
+                errs.push("ROM overflow at ${pc}")
+            } else {
+                let off = (pc - 0x4000)
+                rom[off] = opr
+                if md == 1u8 || md == 5u8 {
+                    let v = eval_expr(nospace(expr_s), names, vals, 2u64, mut errs)
+                    if v < 0 || v > 255 { errs.push("operand out of range (${v}) for ${mn}") }
+                    rom[off + 1] = (v & 255).to_u8()
+                } else if md == 4u8 {
+                    let tgt = eval_expr(nospace(expr_s), names, vals, 2u64, mut errs)
+                    let rel = tgt - (pc.to_i64() + 2)
+                    if rel < -128 || rel > 127 {
+                        errs.push("branch out of range (${rel}) for ${mn} at ${pc} -> ${tgt}")
+                    }
+                    rom[off + 1] = (rel & 255).to_u8()
+                } else if md == 2u8 || md == 3u8 {
+                    let v = eval_expr(nospace(expr_s), names, vals, 2u64, mut errs)
+                    if v < 0 || v > 65535 { errs.push("address out of range (${v}) for ${mn}") }
+                    rom[off + 1] = (v & 255).to_u8()
+                    rom[off + 2] = ((v >> 8) & 255).to_u8()
+                }
+            }
+        } else {
+            // pass 1: just size
+        }
+        pc += size
+    }
+}
+
+/// Assembles `src` into a 16 KB ROM image (loads at $4000) plus a list of errors.
+pub fn assemble(src: str) -> (Vec<u8>, Vec<str>) {
+    let rom: Vec<u8> = Vec.filled(16384, 0u8)
+    let names: Vec<str> = []
+    let vals: Vec<i64> = []
+    let errs: Vec<str> = []
+    asm_pass(src, mut names, mut vals, mut rom, mut errs, 1u64)
+    asm_pass(src, mut names, mut vals, mut rom, mut errs, 2u64)
+    (rom, errs)
+}
+
+/// Largest ROM offset written (for stats / tests).
+pub fn rom_used(rom: Vec<u8>) -> u64 {
+    let last: u64 = 0
+    let i: u64 = 0
+    while i < rom.len() {
+        if rom[i] != 0u8 { last = i + 1 }
+        i += 1
+    }
+    last
+}

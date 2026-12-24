@@ -1,0 +1,306 @@
+namespace blood8
+
+// ---------------------------------------------------------------------------
+// BLOOD-8 — a fantasy console that lives entirely inside Blood.
+//
+//   blood run blood8.main -- rom out.bin           assemble the cartridge -> 16 KB ROM
+//   blood run blood8.main -- frame out.png 600     one film frame (192 x 144)
+//   blood run blood8.main -- frames dir 0 1440     all film frames as PNGs
+//   blood run blood8.main -- wav out.wav           the 60 s soundtrack (48 kHz mono)
+// ---------------------------------------------------------------------------
+
+fn p4(n: u64) -> str {
+    let a = n / 1000 % 10
+    let b = n / 100 % 10
+    let c = n / 10 % 10
+    let d = n % 10
+    "${a}${b}${c}${d}"
+}
+
+fn hex1(v: u8) -> str {
+    if v < 10u8 { return "${v}" }
+    if v == 10u8 { return "A" }
+    if v == 11u8 { return "B" }
+    if v == 12u8 { return "C" }
+    if v == 13u8 { return "D" }
+    if v == 14u8 { return "E" }
+    "F"
+}
+
+const FILM_FPS: u64 = 24
+const FILM_FRAMES: u64 = 1440
+const CON_FRAMES: u64 = 3600
+const NSAMP: u64 = 2880000
+
+/// Fresh machine state: ram, regs, io, vram, bot state, apu envelope/phase, lfsr.
+fn new_machine() -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u64>, Vec<f32>, Vec<f32>) {
+    let ram: Vec<u8> = Vec.filled(4096, 0u8)
+    let regs: Vec<u8> = Vec.filled(8, 0u8)
+    regs[3] = 0xFFu8
+    regs[5] = 0x00u8
+    regs[6] = 0x40u8
+    let io: Vec<u8> = Vec.filled(768, 0u8)
+    let vram: Vec<u8> = Vec.filled(8192, 0u8)
+    let s: u64 = 0
+    while s < 32 {
+        vram[0x1201 + s * 4] = 0xFFu8
+        s += 1
+    }
+    let bs: Vec<u64> = Vec.filled(8, 0u64)
+    let ast: Vec<f32> = Vec.filled(16, 0.0f32)
+    let lfsr: Vec<f32> = Vec.filled(2, 0.0f32)
+    lfsr[0] = 32767.0f32
+    (ram, regs, io, vram, bs, ast, lfsr)
+}
+
+/// Runs one console frame: bot reads the screen, writes JOY, CPU runs to WAI,
+/// then (optionally) 800 audio samples are rendered from the APU state.
+fn sim_frame(mut regs: Vec<u8>, mut ram: Vec<u8>, mut io: Vec<u8>, mut vram: Vec<u8>, rom: Vec<u8>, mut bs: Vec<u64>, cf: u64, mut samples: Vec<f32>, mut ast: Vec<f32>, mut lfsr: Vec<f32>, audio_on: bool) -> u8 {
+    let joy = bot_input(cf, vram, mut bs)
+    io[0x200] = joy
+    let st = run_until_wai(mut regs, mut ram, mut io, mut vram, rom, 40000u64)
+    if audio_on {
+        apu_render(mut samples, cf * 800, io, mut ast, mut lfsr)
+    }
+    st
+}
+
+fn encode_frame(vram: Vec<u8>, io: Vec<u8>) -> Vec<u8> fails { image.Error } {
+    let cols: Vec<u8> = Vec.filled(19200, 0u8)
+    ppu_render(vram, io, mut cols)
+    let fb: Vec<u8> = Vec.filled(OUT_W * OUT_H * 4, 0u8)
+    compose_frame(cols, mut fb)
+    image.png_encode(image.Image { w: OUT_W.to_u32(), h: OUT_H.to_u32(), pixels: move fb })?
+}
+
+/// Mastered sample: soft clip + fades.
+fn master(samples: Vec<f32>, mut out: Vec<f32>) {
+    let n = out.len()
+    let fi: u64 = 1440
+    let fo: u64 = 33600
+    let i: u64 = 0
+    while i < n {
+        let v = samples[i] * 0.30
+        let a = if v < 0.0 { -v } else { v }
+        let c = if a < 1.0 {
+            v * (27.0 + v * v) / (27.0 + 9.0 * v * v)
+        } else if v < 0.0 {
+            -1.0
+        } else {
+            1.0
+        }
+        let g = if i < fi {
+            i.to_f32() / 1440.0
+        } else if i + fo > n {
+            (n - i).to_f32() / 33600.0
+        } else {
+            1.0
+        }
+        out[i] = c * g
+        i += 1
+    }
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, audio.Error, image.Error } {
+    let args = std.os.args()
+    let mode = if args.len() > 0 { args[0] } else { "help" }
+    let (rom, errs) = assemble(cart_source())
+    if errs.len() > 0 {
+        std.sys.Stdio.write_out("assembly failed: ${errs.len()} error(s)\n")?
+        let i: u64 = 0
+        while i < errs.len() && i < 40 {
+            std.sys.Stdio.write_out("  ${errs[i]}\n")?
+            i += 1
+        }
+        return
+    }
+    if mode == "rom" {
+        let path = if args.len() > 1 { args[1] } else { "brickfall.rom" }
+        let used = rom_used(rom)
+        std.sys.Fs.write(path, rom)?
+        std.sys.Stdio.write_out("wrote ${path} (16 KB ROM image, ${used} bytes used)\n")?
+    } else if mode == "frame" {
+        let path = if args.len() > 1 { args[1] } else { "frame.png" }
+        let fi: u64 = if args.len() > 2 { std.num.parse_u64(args[2]) ?? 0 } else { 0 }
+        let (ram, regs, io, vram, bs, ast, lfsr) = new_machine()
+        let samples: Vec<f32> = Vec.filled(0, 0.0f32)
+        let target = (fi * 5) / 2 + 1
+        let cf: u64 = 0
+        let last: u8 = 0u8
+        while cf < target {
+            last = sim_frame(mut regs, mut ram, mut io, mut vram, rom, mut bs, cf, mut samples, mut ast, mut lfsr, false)
+            cf += 1
+        }
+        let png = encode_frame(vram, io)?
+        std.sys.Fs.write(path, png)?
+        std.sys.Stdio.write_out("wrote ${path} (film frame ${fi}, console frame ${target - 1}, status ${last})\n")?
+    } else if mode == "frames" {
+        let dir = if args.len() > 1 { args[1] } else { "frames" }
+        let start: u64 = if args.len() > 2 { std.num.parse_u64(args[2]) ?? 0 } else { 0 }
+        let end: u64 = if args.len() > 3 { std.num.parse_u64(args[3]) ?? FILM_FRAMES } else { FILM_FRAMES }
+        std.sys.Fs.make_dir_all(dir)?
+        let (ram, regs, io, vram, bs, ast, lfsr) = new_machine()
+        let samples: Vec<f32> = Vec.filled(0, 0.0f32)
+        let cf_now: u64 = 0
+        let fi: u64 = start
+        while fi < end && fi < FILM_FRAMES {
+            let target = (fi * 5) / 2 + 1
+            while cf_now < target {
+                sim_frame(mut regs, mut ram, mut io, mut vram, rom, mut bs, cf_now, mut samples, mut ast, mut lfsr, false)
+                cf_now += 1
+            }
+            let png = encode_frame(vram, io)?
+            std.sys.Fs.write("${dir}/f_${p4(fi)}.png", png)?
+            if fi % 48 == 0 { std.sys.Stdio.write_out("frame ${fi}\n")? }
+            fi += 1
+        }
+        std.sys.Stdio.write_out("done ${start}..${end} (console frames ${cf_now})\n")?
+    } else if mode == "wav" {
+        let path = if args.len() > 1 { args[1] } else { "blood8-music.wav" }
+        let (ram, regs, io, vram, bs, ast, lfsr) = new_machine()
+        let samples: Vec<f32> = Vec.filled(NSAMP, 0.0f32)
+        let cf: u64 = 0
+        while cf < CON_FRAMES {
+            sim_frame(mut regs, mut ram, mut io, mut vram, rom, mut bs, cf, mut samples, mut ast, mut lfsr, true)
+            cf += 1
+            if cf % 300 == 0 { std.sys.Stdio.write_out("console frame ${cf}\n")? }
+        }
+        let out: Vec<f32> = Vec.filled(NSAMP, 0.0f32)
+        master(samples, mut out)
+        let wav = audio.encode_wav_mono_i16(out, 48000u32)?
+        std.sys.Fs.write(path, wav)?
+        std.sys.Stdio.write_out("wrote ${path} (${wav.len()} bytes)\n")?
+    } else if mode == "map" {
+        let cf_lim: u64 = if args.len() > 1 { std.num.parse_u64(args[1]) ?? 60 } else { 60 }
+        let (ram, regs, io, vram, bs, ast, lfsr) = new_machine()
+        let samples: Vec<f32> = Vec.filled(0, 0.0f32)
+        let cf: u64 = 0
+        let last: u8 = 0u8
+        while cf < cf_lim {
+            last = sim_frame(mut regs, mut ram, mut io, mut vram, rom, mut bs, cf, mut samples, mut ast, mut lfsr, false)
+            cf += 1
+        }
+        std.sys.Stdio.write_out("console frame ${cf}, status ${last}\n")?
+        std.sys.Stdio.write_out("vars: VX=${ram[0]} VY=${ram[1]} BX=${ram[2]} BY=${ram[3]} PADX=${ram[4]} BRKL=${ram[5]} LIVES=${ram[6]} LEVEL=${ram[11]} SERVE=${ram[16]} SERT=${ram[17]} ST=${ram[18]} DIRX=${ram[29]}\n")?
+        let r: u64 = 0
+        while r < 15 {
+            let line: str = ""
+            let c: u64 = 0
+            while c < 20 {
+                let t = vram[0x1000 + r * 20 + c]
+                let hi = t / 16
+                let lo = t % 16
+                line.push("${hex1(hi)}${hex1(lo)} ")
+                c += 1
+            }
+            std.sys.Stdio.write_out("r${r}: ${line}\n")?
+            r += 1
+        }
+    } else {
+        std.sys.Stdio.write_out("BLOOD-8: modes = rom OUT.bin | frame OUT.png FI | frames DIR [START END] | wav OUT.wav | map [CON_FRAMES]\n")?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// tests
+// ---------------------------------------------------------------------------
+
+test "assembles a tiny program" {
+    let (rom, errs) = assemble("LDA #$$05\nSTA $$10\nHLT\n")
+    assert errs.len() == 0
+    assert rom[0] == OP_LDA_IMM && rom[1] == 5u8
+    assert rom[2] == OP_STA_ABS && rom[3] == 0x10u8 && rom[4] == 0u8
+    assert rom[5] == OP_HLT
+}
+
+test "labels, expressions and branches" {
+    let (rom, errs) = assemble("TEN = 10\nSTART:\nLDA #<MSG\nLDX #>MSG\nLOOP:\nINC $$20\nDEC $$20\nBNE LOOP\nJMP START\nHLT\n.org $$4000+20\nMSG:\n.byte 'A', TEN, $$FF\n")
+    assert errs.len() == 0
+    assert rom[0] == OP_LDA_IMM && rom[1] == 0x14u8
+    assert rom[2] == OP_LDX_IMM && rom[3] == 0x40u8
+    // LOOP is at $4004; INC (3) + DEC (3) -> BNE at $400A, next pc $400C, rel = -8
+    assert rom[10] == OP_BNE && rom[11] == 0xF8u8
+    assert rom[12] == OP_JMP_ABS && rom[13] == 0x00u8 && rom[14] == 0x40u8
+    assert rom[20] == 65u8 && rom[21] == 10u8 && rom[22] == 0xFFu8
+}
+
+test "reports assembly errors" {
+    let (_rom, errs) = assemble("FOO $$10\n")
+    assert errs.len() == 1
+    let (_rom2, errs2) = assemble("JMP NOWHERE\n")
+    assert errs2.len() == 1
+}
+
+test "cpu runs a sum loop" {
+    let src = "LDA #0\nSTA $$30\nLDX #10\nLOOP:\nTXA\nCLC\nADC $$30\nSTA $$30\nDEX\nBNE LOOP\nHLT\n"
+    let (rom, errs) = assemble(src)
+    assert errs.len() == 0
+    let (ram, regs, io, vram, _bs, _ast, _lfsr) = new_machine()
+    let n: u64 = 0
+    let st: u8 = 0u8
+    while n < 1000 && st == 0u8 {
+        st = cpu_step(mut regs, mut ram, mut io, mut vram, rom)
+        n += 1
+    }
+    assert st == 2u8
+    assert ram[0x30] == 55u8
+}
+
+test "cpu subroutine, stack and indirect indexed" {
+    let src = "LDA #$$40\nSTA $$40\nLDA #$$05\nSTA $$41\nLDY #5\nLDA #$$77\nSTA ($$40),Y\nLDA #0\nLDA ($$40),Y\nJSR DOUBLE\nPHA\nLDA #1\nPLA\nSTA $$31\nHLT\nDOUBLE:\nASL A\nRTS\n"
+    let (rom, errs) = assemble(src)
+    assert errs.len() == 0
+    let (ram, regs, io, vram, _bs, _ast, _lfsr) = new_machine()
+    let n: u64 = 0
+    let st: u8 = 0u8
+    while n < 1000 && st == 0u8 {
+        st = cpu_step(mut regs, mut ram, mut io, mut vram, rom)
+        n += 1
+    }
+    assert st == 2u8
+    // $40/$41 point at $0540; ($40),Y with Y=5 -> $0545 sits in RAM
+    assert ram[0x545] == 0x77u8
+    // A = $77 -> ASL -> $EE, survives PHA/PLA
+    assert ram[0x31] == 0xEEu8
+}
+
+test "cartridge assembles cleanly" {
+    let (rom, errs) = assemble(cart_source())
+    assert errs.len() == 0
+    let used = rom_used(rom)
+    assert used > 2500 && used < 16384
+}
+
+test "cartridge boots and draws the title screen" {
+    let (rom, errs) = assemble(cart_source())
+    assert errs.len() == 0
+    let (ram, regs, io, vram, bs, ast, lfsr) = new_machine()
+    let samples: Vec<f32> = Vec.filled(0, 0.0f32)
+    let st = sim_frame(mut regs, mut ram, mut io, mut vram, rom, mut bs, 0u64, mut samples, mut ast, mut lfsr, false)
+    assert st == 1u8
+    // map cells were written (title text and brick strips)
+    let nz: u64 = 0
+    let i: u64 = 0
+    while i < 300 {
+        if vram[0x1000 + i] != 0u8 { nz += 1 }
+        i += 1
+    }
+    assert nz > 40
+    // 'b' -> mint letter 'B' = 45, 'B' -> gold letter = 19
+    assert vram[0x1000 + 1 * 20 + 6] == 45u8
+    assert vram[0x1000 + 3 * 20 + 5] == 19u8
+}
+
+test "a film frame encodes" {
+    let (rom, errs) = assemble(cart_source())
+    assert errs.len() == 0
+    let (ram, regs, io, vram, bs, ast, lfsr) = new_machine()
+    let samples: Vec<f32> = Vec.filled(0, 0.0f32)
+    let cf: u64 = 0
+    while cf < 40 {
+        sim_frame(mut regs, mut ram, mut io, mut vram, rom, mut bs, cf, mut samples, mut ast, mut lfsr, false)
+        cf += 1
+    }
+    let png = encode_frame(vram, io)?
+    assert png.len() > 500
+}

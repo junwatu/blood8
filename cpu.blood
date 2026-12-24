@@ -1,0 +1,299 @@
+namespace blood8
+
+// ---------------------------------------------------------------------------
+// BLOOD-8 CPU
+//
+// regs: [0]=A [1]=X [2]=Y [3]=SP [4]=P (C=1, Z=2, N=4) [5]=PC lo [6]=PC hi
+// Memory map:
+//   $0000-$0FFF  RAM (4 KB, stack page at $0100)
+//   $2000-$2007  PPU  (scroll x, scroll y, vaddr lo, vaddr hi, vdata w, oam idx, oam data w, vram read)
+//   $2100-$2107  APU  (ch1 period, ch1 ctrl, ch2 period, ch2 ctrl, ch3 period, ch3 ctrl, ch4 period, ch4 ctrl)
+//   $2200        JOY  (bit0 left, bit1 right, bit2 up, bit3 down, bit4 A, bit5 B, bit6 start)
+//   $4000-$7FFF  16 KB cartridge ROM
+// ---------------------------------------------------------------------------
+
+const RAM_LEN: u64 = 4096
+const VRAM_LEN: u64 = 8192
+const IO_LEN: u64 = 768
+const ROM_BASE: u64 = 0x4000
+
+fn mem_rd(addr: u64, rom: Vec<u8>, ram: Vec<u8>, io: Vec<u8>, vram: Vec<u8>) -> u8 {
+    if addr < 4096 { return ram[addr] }
+    if addr >= 0x4000 && addr < 0x8000 { return rom[addr - 0x4000] }
+    if addr >= 0x2000 && addr < 0x2300 {
+        let r = addr - 0x2000
+        if r == 7u64 {
+            let va = (io[2].to_u64() | (io[3].to_u64() << 8)) & 0x1FFF
+            return vram[va]
+        }
+        return io[r]
+    }
+    0u8
+}
+
+fn mem_wr(addr: u64, val: u8, mut ram: Vec<u8>, mut io: Vec<u8>, mut vram: Vec<u8>) {
+    if addr < 4096 {
+        ram[addr] = val
+        return
+    }
+    if addr >= 0x2000 && addr < 0x2300 {
+        let r = addr - 0x2000
+        if r == 4u64 {
+            let va = (io[2].to_u64() | (io[3].to_u64() << 8)) & 0x1FFF
+            vram[va] = val
+            let nv = (va + 1) & 0x1FFF
+            io[2] = (nv & 255).to_u8()
+            io[3] = (nv >> 8).to_u8()
+        } else if r == 6u64 {
+            let oi = io[5].to_u64() & 0x7F
+            vram[0x1200 + oi] = val
+            io[5] = ((oi + 1) & 0x7F).to_u8()
+        } else if r != 7u64 {
+            io[r] = val
+        }
+    }
+}
+
+fn set_zn(mut regs: Vec<u8>, v: u8) {
+    let p = regs[4] & 0xF9u8
+    let z = if v == 0u8 { 2u8 } else { 0u8 }
+    let n = if (v & 0x80u8) != 0u8 { 4u8 } else { 0u8 }
+    regs[4] = p | z | n
+}
+
+fn set_c(mut regs: Vec<u8>, on: bool) {
+    let p = regs[4] & 0xFEu8
+    regs[4] = if on { p | 1u8 } else { p }
+}
+
+/// Executes one instruction. Returns 0 = ok, 1 = WAI (frame yield), 2 = HLT,
+/// 3 = PC outside ROM, 4 = illegal opcode.
+fn cpu_step(mut regs: Vec<u8>, mut ram: Vec<u8>, mut io: Vec<u8>, mut vram: Vec<u8>, rom: Vec<u8>) -> u8 {
+    let pc = regs[5].to_u64() | (regs[6].to_u64() << 8)
+    if pc < 0x4000 || pc >= 0x8000 { return 3u8 }
+    let off = pc - 0x4000
+    let op = rom[off]
+    let op1 = if off + 1 < 16384 { rom[off + 1] } else { 0u8 }
+    let op2 = if off + 2 < 16384 { rom[off + 2] } else { 0u8 }
+    let abs_addr = op1.to_u64() | (op2.to_u64() << 8)
+    let npc: u64 = pc + 1
+
+    if op == OP_NOP {
+        // nothing
+    } else if op == OP_HLT {
+        return 2u8
+    } else if op == OP_WAI {
+        regs[5] = ((pc + 1) & 255).to_u8()
+        regs[6] = (((pc + 1) >> 8) & 255).to_u8()
+        return 1u8
+    } else if op == OP_LDA_IMM {
+        regs[0] = op1
+        set_zn(mut regs, regs[0])
+        npc = pc + 2
+    } else if op == OP_LDA_ABS {
+        regs[0] = mem_rd(abs_addr, rom, ram, io, vram)
+        set_zn(mut regs, regs[0])
+        npc = pc + 3
+    } else if op == OP_LDA_ABSX {
+        regs[0] = mem_rd((abs_addr + regs[1].to_u64()) & 0xFFFF, rom, ram, io, vram)
+        set_zn(mut regs, regs[0])
+        npc = pc + 3
+    } else if op == OP_LDA_INDY {
+        let zp = op1.to_u64()
+        let base = ram[zp].to_u64() | (ram[(zp + 1) & 255].to_u64() << 8)
+        regs[0] = mem_rd((base + regs[2].to_u64()) & 0xFFFF, rom, ram, io, vram)
+        set_zn(mut regs, regs[0])
+        npc = pc + 2
+    } else if op == OP_LDX_IMM {
+        regs[1] = op1
+        set_zn(mut regs, regs[1])
+        npc = pc + 2
+    } else if op == OP_LDX_ABS {
+        regs[1] = mem_rd(abs_addr, rom, ram, io, vram)
+        set_zn(mut regs, regs[1])
+        npc = pc + 3
+    } else if op == OP_LDY_IMM {
+        regs[2] = op1
+        set_zn(mut regs, regs[2])
+        npc = pc + 2
+    } else if op == OP_LDY_ABS {
+        regs[2] = mem_rd(abs_addr, rom, ram, io, vram)
+        set_zn(mut regs, regs[2])
+        npc = pc + 3
+    } else if op == OP_STA_ABS {
+        mem_wr(abs_addr, regs[0], mut ram, mut io, mut vram)
+        npc = pc + 3
+    } else if op == OP_STA_ABSX {
+        mem_wr((abs_addr + regs[1].to_u64()) & 0xFFFF, regs[0], mut ram, mut io, mut vram)
+        npc = pc + 3
+    } else if op == OP_STA_INDY {
+        let zp = op1.to_u64()
+        let base = ram[zp].to_u64() | (ram[(zp + 1) & 255].to_u64() << 8)
+        mem_wr((base + regs[2].to_u64()) & 0xFFFF, regs[0], mut ram, mut io, mut vram)
+        npc = pc + 2
+    } else if op == OP_STX_ABS {
+        mem_wr(abs_addr, regs[1], mut ram, mut io, mut vram)
+        npc = pc + 3
+    } else if op == OP_STY_ABS {
+        mem_wr(abs_addr, regs[2], mut ram, mut io, mut vram)
+        npc = pc + 3
+    } else if op == OP_TAX {
+        regs[1] = regs[0]
+        set_zn(mut regs, regs[1])
+    } else if op == OP_TXA {
+        regs[0] = regs[1]
+        set_zn(mut regs, regs[0])
+    } else if op == OP_TAY {
+        regs[2] = regs[0]
+        set_zn(mut regs, regs[2])
+    } else if op == OP_TYA {
+        regs[0] = regs[2]
+        set_zn(mut regs, regs[0])
+    } else if op == OP_ADC_IMM || op == OP_ADC_ABS {
+        let val = if op == OP_ADC_IMM { op1 } else { mem_rd(abs_addr, rom, ram, io, vram) }
+        let c = regs[4] & 1u8
+        let s = regs[0].to_u64() + val.to_u64() + c.to_u64()
+        regs[0] = (s & 255).to_u8()
+        set_c(mut regs, s > 255)
+        set_zn(mut regs, regs[0])
+        npc = if op == OP_ADC_IMM { pc + 2 } else { pc + 3 }
+    } else if op == OP_SBC_IMM || op == OP_SBC_ABS {
+        let val = if op == OP_SBC_IMM { op1 } else { mem_rd(abs_addr, rom, ram, io, vram) }
+        let c = regs[4] & 1u8
+        let t = regs[0].to_i64() - val.to_i64() - (1 - c.to_i64())
+        set_c(mut regs, t >= 0)
+        regs[0] = (t & 255).to_u8()
+        set_zn(mut regs, regs[0])
+        npc = if op == OP_SBC_IMM { pc + 2 } else { pc + 3 }
+    } else if op == OP_AND_IMM || op == OP_AND_ABS {
+        let val = if op == OP_AND_IMM { op1 } else { mem_rd(abs_addr, rom, ram, io, vram) }
+        regs[0] = regs[0] & val
+        set_zn(mut regs, regs[0])
+        npc = if op == OP_AND_IMM { pc + 2 } else { pc + 3 }
+    } else if op == OP_ORA_IMM {
+        regs[0] = regs[0] | op1
+        set_zn(mut regs, regs[0])
+        npc = pc + 2
+    } else if op == OP_EOR_IMM {
+        regs[0] = regs[0] ^ op1
+        set_zn(mut regs, regs[0])
+        npc = pc + 2
+    } else if op == OP_CMP_IMM || op == OP_CMP_ABS {
+        let val = if op == OP_CMP_IMM { op1 } else { mem_rd(abs_addr, rom, ram, io, vram) }
+        let a = regs[0].to_i64()
+        set_c(mut regs, a >= val.to_i64())
+        set_zn(mut regs, ((a - val.to_i64()) & 255).to_u8())
+        npc = if op == OP_CMP_IMM { pc + 2 } else { pc + 3 }
+    } else if op == OP_CPX_IMM {
+        let x = regs[1].to_i64()
+        set_c(mut regs, x >= op1.to_i64())
+        set_zn(mut regs, ((x - op1.to_i64()) & 255).to_u8())
+        npc = pc + 2
+    } else if op == OP_CPY_IMM {
+        let y = regs[2].to_i64()
+        set_c(mut regs, y >= op1.to_i64())
+        set_zn(mut regs, ((y - op1.to_i64()) & 255).to_u8())
+        npc = pc + 2
+    } else if op == OP_INC_ABS {
+        let v = ((mem_rd(abs_addr, rom, ram, io, vram).to_u64() + 1) & 255).to_u8()
+        mem_wr(abs_addr, v, mut ram, mut io, mut vram)
+        set_zn(mut regs, v)
+        npc = pc + 3
+    } else if op == OP_DEC_ABS {
+        let v = ((mem_rd(abs_addr, rom, ram, io, vram).to_u64() + 255) & 255).to_u8()
+        mem_wr(abs_addr, v, mut ram, mut io, mut vram)
+        set_zn(mut regs, v)
+        npc = pc + 3
+    } else if op == OP_INX {
+        regs[1] = ((regs[1].to_u64() + 1) & 255).to_u8()
+        set_zn(mut regs, regs[1])
+    } else if op == OP_DEX {
+        regs[1] = ((regs[1].to_u64() + 255) & 255).to_u8()
+        set_zn(mut regs, regs[1])
+    } else if op == OP_INY {
+        regs[2] = ((regs[2].to_u64() + 1) & 255).to_u8()
+        set_zn(mut regs, regs[2])
+    } else if op == OP_DEY {
+        regs[2] = ((regs[2].to_u64() + 255) & 255).to_u8()
+        set_zn(mut regs, regs[2])
+    } else if op == OP_CLC {
+        set_c(mut regs, false)
+    } else if op == OP_SEC {
+        set_c(mut regs, true)
+    } else if op == OP_ASL_A {
+        let a = regs[0]
+        set_c(mut regs, (a & 0x80u8) != 0u8)
+        regs[0] = ((a.to_u64() << 1) & 255).to_u8()
+        set_zn(mut regs, regs[0])
+    } else if op == OP_LSR_A {
+        let a = regs[0]
+        set_c(mut regs, (a & 1u8) != 0u8)
+        regs[0] = a >> 1
+        set_zn(mut regs, regs[0])
+    } else if op == OP_JMP_ABS {
+        npc = abs_addr
+    } else if op == OP_JSR_ABS {
+        let ret = pc + 3
+        let sp = regs[3].to_u64()
+        ram[0x100 + sp] = ((ret >> 8) & 255).to_u8()
+        ram[0x100 + ((sp + 255) & 255)] = (ret & 255).to_u8()
+        regs[3] = ((sp + 254) & 255).to_u8()
+        npc = abs_addr
+    } else if op == OP_RTS {
+        let sp = regs[3].to_u64()
+        let lo = ram[0x100 + ((sp + 1) & 255)].to_u64()
+        let hi = ram[0x100 + ((sp + 2) & 255)].to_u64()
+        regs[3] = ((sp + 2) & 255).to_u8()
+        npc = lo | (hi << 8)
+    } else if op == OP_PHA {
+        let sp = regs[3].to_u64()
+        ram[0x100 + sp] = regs[0]
+        regs[3] = ((sp + 255) & 255).to_u8()
+    } else if op == OP_PLA {
+        let sp = (regs[3].to_u64() + 1) & 255
+        regs[3] = sp.to_u8()
+        regs[0] = ram[0x100 + sp]
+        set_zn(mut regs, regs[0])
+    } else if op == OP_BNE || op == OP_BEQ || op == OP_BCC || op == OP_BCS || op == OP_BPL || op == OP_BMI || op == OP_BRA {
+        let p = regs[4]
+        let take = if op == OP_BRA { true }
+            else if op == OP_BNE { (p & 2u8) == 0u8 }
+            else if op == OP_BEQ { (p & 2u8) != 0u8 }
+            else if op == OP_BCC { (p & 1u8) == 0u8 }
+            else if op == OP_BCS { (p & 1u8) != 0u8 }
+            else if op == OP_BPL { (p & 4u8) == 0u8 }
+            else { (p & 4u8) != 0u8 }
+        let rel = if op1 >= 128u8 { op1.to_i64() - 256 } else { op1.to_i64() }
+        npc = if take { ((pc.to_i64() + 2 + rel) & 0xFFFF).to_u64() } else { pc + 2 }
+    } else {
+        return 4u8
+    }
+
+    regs[5] = (npc & 255).to_u8()
+    regs[6] = ((npc >> 8) & 255).to_u8()
+    0u8
+}
+
+/// Runs the CPU until WAI/HLT or `budget` instructions; returns (instructions run, status).
+fn cpu_run_frame(mut regs: Vec<u8>, mut ram: Vec<u8>, mut io: Vec<u8>, mut vram: Vec<u8>, rom: Vec<u8>, budget: u64) -> (u64, u8) {
+    let n: u64 = 0
+    let st: u8 = 0u8
+    while n < budget {
+        st = cpu_step(mut regs, mut ram, mut io, mut vram, rom)
+        n += 1
+        if st != 0u8 { break }
+    }
+    (n, st)
+}
+
+/// Runs the CPU for one console frame and returns just the stop status.
+fn run_until_wai(mut regs: Vec<u8>, mut ram: Vec<u8>, mut io: Vec<u8>, mut vram: Vec<u8>, rom: Vec<u8>, budget: u64) -> u8 {
+    let n: u64 = 0
+    let st: u8 = 0u8
+    while n < budget {
+        st = cpu_step(mut regs, mut ram, mut io, mut vram, rom)
+        n += 1
+        if st != 0u8 { break }
+    }
+    st
+}
