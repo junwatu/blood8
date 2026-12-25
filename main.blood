@@ -10,7 +10,7 @@ namespace blood8
 //   blood run blood8.main -- map 900               tilemap + zero page at console frame 900
 //   blood run blood8.main -- log 3600 1            zero-page hex dump per console frame
 //
-//   every mode accepts a trailing `--game brickfall|serpent|volley|galax|hopper`
+//   every mode accepts a trailing `--game brickfall|serpent|volley|galax|hopper|commando`
 //   (default brickfall); `log` is the fast path for tuning the bots.
 // ---------------------------------------------------------------------------
 
@@ -43,7 +43,7 @@ fn flag_val(args: Vec<str>, flag: str) -> str {
 }
 
 fn is_game(g: str) -> bool {
-    g == "brickfall" || g == "serpent" || g == "volley" || g == "galax" || g == "hopper"
+    g == "brickfall" || g == "serpent" || g == "volley" || g == "galax" || g == "hopper" || g == "commando"
 }
 
 fn source_for(game: str) -> str {
@@ -51,6 +51,7 @@ fn source_for(game: str) -> str {
     if game == "volley" { return volley_source() }
     if game == "galax" { return galax_source() }
     if game == "hopper" { return hopper_source() }
+    if game == "commando" { return commando_source() }
     cart_source()
 }
 
@@ -59,6 +60,7 @@ fn title_for(game: str) -> str {
     if game == "volley" { return "VOLLEY" }
     if game == "galax" { return "GALAX" }
     if game == "hopper" { return "HOPPER" }
+    if game == "commando" { return "COMMANDO" }
     "BRICKFALL"
 }
 
@@ -67,6 +69,7 @@ fn bot_for(game: str) -> u64 {
     if game == "volley" { return BOT_VOLLEY }
     if game == "galax" { return BOT_GALAX }
     if game == "hopper" { return BOT_HOPPER }
+    if game == "commando" { return BOT_COMMANDO }
     BOT_BRICKFALL
 }
 
@@ -150,7 +153,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.I
     let gflag = flag_val(args.clone(), "--game")
     let game = if gflag == "" { "brickfall" } else { gflag }
     if !is_game(game) {
-        std.sys.Stdio.write_out("unknown game '${game}' (choose brickfall, serpent, volley, galax or hopper)\n")?
+        std.sys.Stdio.write_out("unknown game '${game}' (choose brickfall, serpent, volley, galax, hopper or commando)\n")?
         return
     }
     let title = title_for(game)
@@ -257,6 +260,14 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.I
             std.sys.Stdio.write_out("r${r}: ${line}\n")?
             r += 1
         }
+        if game == "commando" {
+            let sp: u64 = 0
+            while sp < 17 {
+                let so = 0x1200 + sp * 4
+                std.sys.Stdio.write_out("s${sp}: x=${vram[so]} y=${vram[so + 1]} t=${vram[so + 2]}\n")?
+                sp += 1
+            }
+        }
     } else if mode == "log" {
         let cf_lim: u64 = if args.len() > 1 { std.num.parse_u64(args[1]) ?? 600 } else { 600 }
         let step: u64 = if args.len() > 2 { std.num.parse_u64(args[2]) ?? 1 } else { 1 }
@@ -277,7 +288,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.I
             cf += 1
         }
     } else {
-        std.sys.Stdio.write_out("BLOOD-8: modes = rom OUT.bin | frame OUT.png FI | frames DIR [START END] | wav OUT.wav | map [CON_FRAMES] | log CON_FRAMES [STEP]   (append --game brickfall|serpent|volley|galax|hopper)\n")?
+        std.sys.Stdio.write_out("BLOOD-8: modes = rom OUT.bin | frame OUT.png FI | frames DIR [START END] | wav OUT.wav | map [CON_FRAMES] | log CON_FRAMES [STEP]   (append --game brickfall|serpent|volley|galax|hopper|commando)\n")?
     }
 }
 
@@ -472,6 +483,31 @@ test "hopper cartridge assembles and scores" {
     assert ram[0x09] == 3u8
     assert ram[0x28] == 2u8
     assert ram[0x0A] == 3u8
+}
+
+test "rejects overlapping rom data" {
+    // the first NOP claims $4000; a second .org $4000 must be reported
+    let (_r, e) = assemble("NOP\n.org $4000\nNOP\n")
+    assert e.len() == 1
+}
+
+test "commando cartridge assembles and clears the stage" {
+    let (rom, errs) = assemble(commando_source())
+    assert errs.len() == 0
+    let used = rom_used(rom)
+    assert used > 2500 && used < 16384
+    let (ram, regs, io, vram, bs, ast, lfsr) = new_machine()
+    let samples: Vec<f32> = Vec.filled(0, 0.0f32)
+    let cf: u64 = 0
+    while cf < 1440 {
+        sim_frame(mut regs, mut ram, mut io, mut vram, rom.clone(), mut bs, cf, BOT_COMMANDO, mut samples, mut ast, mut lfsr, false)
+        cf += 1
+    }
+    // ST = 3 (mission complete), all three lives kept, cam 230, score 5400
+    assert ram[0x07] == 3u8
+    assert ram[0x0B] == 3u8
+    assert ram[0x0C] == 230u8
+    assert ram[0x2E] == 5u8 && ram[0x2D] == 4u8 && ram[0x2C] == 0u8 && ram[0x2B] == 0u8
 }
 
 test "a film frame encodes" {

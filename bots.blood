@@ -15,6 +15,7 @@ const BOT_SERPENT: u64 = 1
 const BOT_VOLLEY: u64 = 2
 const BOT_GALAX: u64 = 3
 const BOT_HOPPER: u64 = 4
+const BOT_COMMANDO: u64 = 5
 
 const SCR_MAP: u64 = 0x1000
 const SCR_OAM: u64 = 0x1200
@@ -30,6 +31,7 @@ fn bot_input(bot: u64, cf: u64, vram: Vec<u8>, mut bs: Vec<u64>) -> u8 {
     if bot == BOT_VOLLEY { return volley_bot(cf, vram, mut bs) }
     if bot == BOT_GALAX { return galax_bot(cf, vram, mut bs) }
     if bot == BOT_HOPPER { return hopper_bot(cf, vram, mut bs) }
+    if bot == BOT_COMMANDO { return commando_bot(cf, vram, mut bs) }
     brickfall_bot(cf, vram, mut bs)
 }
 
@@ -368,4 +370,102 @@ fn hopper_bot(cf: u64, vram: Vec<u8>, mut bs: Vec<u64>) -> u8 {
     let lane = ((96 - lane_y) / 16).to_u64()
     if hopper_lane_clear(vram, bs, lane, px) { return 0x04u8 }
     0u8
+}
+
+// ---------------------------------------------------------------------------
+// COMMANDO: run right through the stage, jump solid walls and pits, shoot
+// ground enemies straight ahead and gunners on the overhead platforms up.
+// Tile ids used: 1/2/4/5 solid, 3 one-way platform, 12..16 enemies/explosions.
+// The runner is sprite 0 (always drawn while playing, hidden on title/end
+// screens); enemies are sprites 5..12; enemy bullets 13..16.
+// ---------------------------------------------------------------------------
+fn commando_tile(vram: Vec<u8>, row: i64, col: i64) -> u8 {
+    if row < 1 || row > 14 || col < 0 || col > 19 { return 0u8 }
+    vram[SCR_MAP + row.to_u64() * 20 + col.to_u64()]
+}
+
+fn commando_solid(t: u8) -> bool {
+    t == 1u8 || t == 2u8 || t == 4u8 || t == 5u8
+}
+
+fn commando_bot(cf: u64, vram: Vec<u8>, mut bs: Vec<u64>) -> u8 {
+    let tile = vram[SCR_OAM + 2]
+    if tile == 0u8 {
+        bs[0] = bs[0] + 1
+        return press_a(bs[0])
+    }
+    bs[0] = 0
+    let px = vram[SCR_OAM].to_i64()
+    let py = vram[SCR_OAM + 1].to_i64()
+    // sprite 1 shows the jump pose (tile 9) while airborne
+    let air = vram[SCR_OAM + 6] == 9u8
+    // enemies in range: on our level (near = stop and shoot, far = shoot while
+    // running) or above on a platform (shoot up while running)
+    let ground_near: i64 = 0
+    let ground_far: i64 = 0
+    let air_en: i64 = 0
+    let i: u64 = 0
+    while i < 8 {
+        let o = SCR_OAM + 4 * (5 + i)
+        let t = vram[o + 2]
+        if t >= 12u8 && t <= 14u8 {
+            let ex = vram[o].to_i64()
+            let ey = vram[o + 1].to_i64()
+            if ex + 8 > px - 2 && ex < px + 88 {
+                if ey + 8 <= py + 2 {
+                    air_en = air_en + 1
+                } else if ey < py + 16 {
+                    if ex < px + 56 {
+                        // only stand and shoot when the bullet row is not walled off
+                        let brow = (py + 7) / 8
+                        let c0 = (px + 9) / 8
+                        let c1 = (ex + 7) / 8
+                        let blocked = false
+                        let c = c0
+                        while c <= c1 && c < 20 {
+                            if commando_solid(commando_tile(vram, brow, c)) { blocked = true }
+                            c += 1
+                        }
+                        if blocked {
+                            ground_far = ground_far + 1
+                        } else {
+                            ground_near = ground_near + 1
+                        }
+                    } else {
+                        ground_far = ground_far + 1
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    // terrain ahead: wall rows in front of the leading foot, or a pit
+    let col = (px + 10) / 8
+    let r0 = (py + 2) / 8
+    let r1 = (py + 15) / 8
+    let jump = false
+    let r = r0
+    while r <= r1 {
+        if commando_solid(commando_tile(vram, r, col)) { jump = true }
+        r += 1
+    }
+    let t13 = commando_tile(vram, 13, col)
+    let t14 = commando_tile(vram, 14, col)
+    let f13 = commando_solid(t13) || t13 == 3u8
+    let f14 = commando_solid(t14) || t14 == 3u8
+    if !f13 && !f14 { jump = true }
+    let inp: u8 = 0x02u8
+    if jump { inp = inp | 0x10u8 }
+    if !air {
+        if ground_near > 0 || ground_far > 0 {
+            inp = inp | 0x20u8
+        } else if air_en > 0 {
+            inp = inp | 0x24u8
+        }
+    } else if air_en > 0 && ground_near == 0 && ground_far == 0 {
+        inp = inp | 0x24u8
+    }
+    // stand and shoot only when nothing needs jumping right now
+    if ground_near > 0 && !jump && !air { return 0x20u8 }
+    inp
 }

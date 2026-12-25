@@ -167,8 +167,29 @@ fn eval_expr(expr: str, names: Vec<str>, vals: Vec<i64>, pass: u64, mut errs: Ve
     total
 }
 
+/// Claims `size` ROM bytes at `off`; reports an overlap when any is already taken.
+fn rom_claim(mut used: Vec<u8>, off: u64, size: u64, pc: u64, what: str, mut errs: Vec<str>) -> bool {
+    let k: u64 = 0
+    let clash = false
+    while k < size {
+        if used[off + k] != 0u8 { clash = true }
+        k += 1
+    }
+    if clash {
+        errs.push("ROM overlap at ${pc} (${what})")
+        return false
+    }
+    k = 0
+    while k < size {
+        used[off + k] = 1u8
+        k += 1
+    }
+    true
+}
+
 fn asm_pass(src: str, mut names: Vec<str>, mut vals: Vec<i64>, mut rom: Vec<u8>, mut errs: Vec<str>, pass: u64) {
     let lines = src.lines()
+    let used: Vec<u8> = Vec.filled(16384, 0u8)
     let pc: u64 = 0x4000
     let li: u64 = 0
     while li < lines.len() {
@@ -198,7 +219,7 @@ fn asm_pass(src: str, mut names: Vec<str>, mut vals: Vec<i64>, mut rom: Vec<u8>,
                     if pass >= 2u64 {
                         if pc < 0x4000 || pc >= 0x8000 {
                             errs.push("ROM overflow at ${pc}")
-                        } else {
+                        } else if rom_claim(mut used, pc - 0x4000, 1u64, pc, dir, mut errs) {
                             rom[(pc - 0x4000)] = (v & 255).to_u8()
                         }
                     }
@@ -213,7 +234,7 @@ fn asm_pass(src: str, mut names: Vec<str>, mut vals: Vec<i64>, mut rom: Vec<u8>,
                     if pass >= 2u64 {
                         if pc + 1 < 0x4000 || pc + 1 >= 0x8000 {
                             errs.push("ROM overflow at ${pc}")
-                        } else {
+                        } else if rom_claim(mut used, pc - 0x4000, 2u64, pc, dir, mut errs) {
                             rom[(pc - 0x4000)] = (v & 255).to_u8()
                             rom[(pc + 1 - 0x4000)] = ((v >> 8) & 255).to_u8()
                         }
@@ -235,7 +256,7 @@ fn asm_pass(src: str, mut names: Vec<str>, mut vals: Vec<i64>, mut rom: Vec<u8>,
                         while ci < body.len() {
                             if pc < 0x4000 || pc >= 0x8000 {
                                 errs.push("ROM overflow at ${pc}")
-                            } else {
+                            } else if rom_claim(mut used, pc - 0x4000, 1u64, pc, dir, mut errs) {
                                 rom[(pc - 0x4000)] = body.byte(ci)
                             }
                             pc += 1
@@ -243,7 +264,7 @@ fn asm_pass(src: str, mut names: Vec<str>, mut vals: Vec<i64>, mut rom: Vec<u8>,
                         }
                         if pc < 0x4000 || pc >= 0x8000 {
                             errs.push("ROM overflow at ${pc}")
-                        } else {
+                        } else if rom_claim(mut used, pc - 0x4000, 1u64, pc, dir, mut errs) {
                             rom[(pc - 0x4000)] = 0u8
                         }
                         pc += 1
@@ -333,6 +354,8 @@ fn asm_pass(src: str, mut names: Vec<str>, mut vals: Vec<i64>, mut rom: Vec<u8>,
                 errs.push("bad operand for ${mn}: ${operand}")
             } else if pc < 0x4000 || pc + size > 0x8000 {
                 errs.push("ROM overflow at ${pc}")
+            } else if !rom_claim(mut used, pc - 0x4000, size, pc, mn, mut errs) {
+                // overlap already reported
             } else {
                 let off = (pc - 0x4000)
                 rom[off] = opr

@@ -1,11 +1,18 @@
 #!/usr/bin/env python3
 """Embeds a BLOOD-8 cartridge (tools/<asm> + tools/<tiles>) as a Blood string vector.
 
-Usage: build_cart.py [brickfall|serpent|volley|galax|hopper]
+Usage: build_cart.py [brickfall|serpent|volley|galax|hopper|commando]
 
-  brickfall (default) -> cart.blood    pub fn cart_source()
-  serpent             -> serpent.blood pub fn serpent_source()
-  volley              -> volley.blood  pub fn volley_source()
+  brickfall (default) -> cart.blood     pub fn cart_source()
+  serpent             -> serpent.blood  pub fn serpent_source()
+  volley              -> volley.blood   pub fn volley_source()
+  galax               -> galax.blood    pub fn galax_source()
+  hopper              -> hopper.blood   pub fn hopper_source()
+  commando            -> commando.blood pub fn commando_source()
+
+Markers inside the asm are replaced by the matching data file when present:
+  ;@@TILES@@ -> tools/tiles_<name>.txt     ;@@LEVEL@@ -> tools/level_<name>.txt
+  ;@@ENTAB@@ -> tools/entab_<name>.txt
 """
 import os
 import sys
@@ -17,6 +24,7 @@ CARTS = {
     "volley": ("volley.asm", "tiles_volley.txt", "volley.blood", "volley_source"),
     "galax": ("galax.asm", "tiles_galax.txt", "galax.blood", "galax_source"),
     "hopper": ("hopper.asm", "tiles_hopper.txt", "hopper.blood", "hopper_source"),
+    "commando": ("commando.asm", "tiles_commando.txt", "commando.blood", "commando_source"),
 }
 
 name = sys.argv[1] if len(sys.argv) > 1 else "brickfall"
@@ -26,10 +34,16 @@ asm_file, tiles_file, out_file, fn = CARTS[name]
 
 src = open(os.path.join(here, asm_file)).read().split("\n")
 tiles = open(os.path.join(here, tiles_file)).read().rstrip("\n").split("\n")
+extras = {"@@TILES@@": tiles}
+for marker, fname in (("@@LEVEL@@", "level_%s.txt" % name), ("@@ENTAB@@", "entab_%s.txt" % name)):
+    path = os.path.join(here, fname)
+    if os.path.exists(path):
+        extras[marker] = open(path).read().rstrip("\n").split("\n")
 out = []
 for line in src:
-    if line.strip() == ";@@TILES@@":
-        out.extend(tiles)
+    st = line.strip()
+    if st.startswith(";") and st[1:].strip() in extras:
+        out.extend(extras[st[1:].strip()])
     else:
         out.append(line)
 while out and out[-1].strip() == "":
